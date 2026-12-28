@@ -36,6 +36,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from xml.sax.saxutils import quoteattr
 
+import hair
+import hidpi
+import leonardo
+
 # PyInstaller の画面版では標準出力が接続されず None になる。
 # rembg の初回モデル取得で tqdm が stderr へ進捗を書こうとするため、
 # 書き込み先を破棄用ストリームで補う。
@@ -64,9 +68,9 @@ except Exception:  # noqa: BLE001
     HAS_DND = False
 
 SUPPORTED_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif"}
-APP_VERSION = "v2.4.0"
+APP_VERSION = "v2.4.1-rc1 Hair Trial"
 APP_ICON_FILENAME = "fm_face_processor.ico"
-APP_USER_MODEL_ID = "kumajia.FMFaceProcessor"
+APP_USER_MODEL_ID = "kumajia.FMFaceProcessor.HairTrial"
 # 「ID」に続く数字（FMのperson ID）を拾う
 # FMのperson IDは5桁以上。2桁以上を拾うと "Real Madrid 2024 Unique ID 1928374651"
 # のような文字列で年号や背番号を先に拾ってしまうため下限を上げてある。
@@ -420,8 +424,8 @@ def is_already_cutout(img, min_ratio=0.05):
         return False
 
 
-def _removebg_mask_is_incomplete(img, face_box=None):
-    """remove.bgが背景をほぼ残した場合を検出し、理由も返す。"""
+def _leonardo_mask_is_incomplete(img, face_box=None):
+    """Leonardo.Aiが背景をほぼ残した場合を検出し、理由も返す。"""
     try:
         import numpy as np
         alpha = np.asarray(img.convert("RGBA").getchannel("A"), dtype=np.uint8)
@@ -483,66 +487,73 @@ def _removebg_mask_is_incomplete(img, face_box=None):
         return False, ""
 
 
-def remove_background(img, model_name, alpha_matting=False, log=None, removebg_key=None,
-                      face_box=None):
-    """背景除去。remove.bg のAPIキーがあればそちらを優先（髪の品質が高い）。
-    失敗時やキー無しはローカルAIで処理。メモリ不足時は軽量モデルで再試行。"""
-    if removebg_key:
-        from PIL import Image
+_API_REASONS = {
+    "missing": ("APIキー未入力", "missing API key", "API anahtarı eksik"),
+    "auth": ("認証失敗・キーを確認", "authentication failed, check API key", "kimlik doğrulanamadı, anahtarı kontrol edin"),
+    "funds": ("残高不足", "insufficient balance", "yetersiz bakiye"),
+    "rate": ("回数制限", "rate limit", "istek sınırı"),
+    "timeout": ("タイムアウト（課金不明・再送なし）", "timeout (charge unknown, no retry)", "zaman aşımı (ücret belirsiz, tekrar yok)"),
+    "network": ("通信失敗（課金不明・再送なし）", "network failure (charge unknown, no retry)", "ağ hatası (ücret belirsiz, tekrar yok)"),
+    "pixels": ("PNG上限の1,000万画素超・未送信", "over 10 MP PNG limit, not sent", "10 MP PNG sınırı aşıldı, gönderilmedi"),
+    "bytes": ("送信PNGが25 MB超・未送信", "input PNG exceeds 25 MB, not sent", "giriş PNG dosyası 25 MB üstünde, gönderilmedi"),
+    "limit": ("データ容量超過", "payload too large", "veri boyutu sınırı aşıldı"),
+    "empty": ("結果なし", "no result", "sonuç yok"),
+    "invalid": ("応答形式が不正", "invalid response", "geçersiz yanıt"),
+    "download": ("結果を取得できません", "result download failed", "sonuç indirilemedi"),
+    "size": ("元画像と寸法が異なる", "output dimensions changed", "çıktı boyutları değişti"),
+    "image": ("透過PNGが不正", "invalid transparent PNG", "geçersiz şeffaf PNG"),
+    "incomplete": ("切り抜きが不完全", "incomplete cutout", "eksik kesim"),
+    "api": ("APIエラー", "API error", "API hatası"),
+}
+
+
+def _api_counts(stats):
+    # Diagnostics get only fixed reason codes and integer totals.
+    return {code: stats["api_" + code] for code in _API_REASONS if stats.get("api_" + code)}
+
+
+def _routing_text(record):
+    api = record.get("leonardo_ok", 0)
+    local = record.get("cpu_images", 0) + record.get("gpu_images", 0)
+    summary = t(f"背景透過の採用結果（保存前） Leonardo.Ai {api} 枚 / ローカル {local} 枚",
+                f"Cutouts before saving: Leonardo.Ai {api} / local {local}",
+                f"Kayıt öncesi kesimler: Leonardo.Ai {api} / yerel {local}")
+    if local:
+        summary += " (" + rembg_actual_text(record) + ")"
+    reasons = record.get("api_reasons", {})
+    if reasons:
+        summary += t("  切替理由 ", "  Fallback reasons: ", "  Geçiş nedenleri: ")
+        summary += ", ".join(f"{t(*label)} ×{reasons[code]}" for code, label in _API_REASONS.items() if reasons.get(code))
+    return summary
+
+
+def remove_background(img, model_name, alpha_matting=False, log=None, leonardo_key=None,
+                      face_box=None, cancel=None):
+    """None disables external processing. An explicitly enabled but blank key stays local."""
+    if leonardo_key is not None:
         try:
-            out = _remove_background_removebg(img, removebg_key)
-            work = img.convert("RGBA")
-            if out.size != work.size:
-                # 無料枠はプレビュー解像度（小さめ）で返るため、
-                # 透過情報だけを元のサイズに戻して元画像に適用する（座標と画質を保つ）
-                big = out.resize(work.size, Image.LANCZOS)
-                work.putalpha(big.getchannel("A"))
-                # 輪郭ぎわの数pxだけ remove.bg の補正済みカラーを使う
-                # （元画像のフチは背景色と混ざって黄ばむため。内側は元画像の高画質を保つ）
-                try:
-                    import numpy as np
-                    import cv2
-                    wa = np.asarray(work, dtype=np.uint8).copy()
-                    ba = np.asarray(big, dtype=np.uint8)
-                    fg = (wa[..., 3] > 0).astype(np.uint8)
-                    distin = cv2.distanceTransform(fg, cv2.DIST_L2, 3)
-                    band = (distin > 0) & (distin <= max(3.0, min(work.size) * 0.012))
-                    wa[..., :3][band] = ba[..., :3][band]
-                    work = Image.fromarray(wa, "RGBA")
-                except Exception:  # noqa: BLE001
-                    pass
-                out = work
-            # サイズが同じで返ってきた場合も同じ後処理を通す（小さい入力だけ品質が変わるのを防ぐ）
+            out = leonardo.cutout(img, leonardo_key, cancel)
             out = _defringe(out, src=img)
-            incomplete, reason = _removebg_mask_is_incomplete(out, face_box)
-            if incomplete:
-                if log:
-                    log(t(f"  [i] remove.bgの切り抜きが不完全なため、ローカルAIで再処理します: {reason}",
-                          f"  [i] remove.bg cutout was incomplete; retrying with local AI: {reason}", f'  [i] remove.bg arka planı tam kaldıramadı; yerel yapay zekâ ile yeniden deneniyor: {reason}'))
-                _count_result("removebg_incomplete")
-                try:
-                    return _remove_background_once(img, model_name, alpha_matting, log=log)
-                except Exception as local_error:  # noqa: BLE001
-                    message = t(
-                        f"remove.bgとローカルAIの両方で背景除去に失敗しました: {local_error}",
-                        f"Both remove.bg and local AI background removal failed: {local_error}", f'Hem remove.bg hem de yerel yapay zekâ ile arka plan kaldırma başarısız oldu: {local_error}')
-                    if log:
-                        log(t(f"  [!] {message}（この画像は保存しません）",
-                              f"  [!] {message} (this image will not be saved)", f'  [!] {message} (bu görüntü kaydedilmeyecek)'))
-                    raise BackgroundRemovalError(message) from local_error
-            if log:
-                log(t("  [i] remove.bg で背景を除去しました", "  [i] Background removed via remove.bg", '  [i] Arka plan remove.bg ile kaldırıldı'))
-            _count_result("removebg_ok")
-            return out
-        except BackgroundRemovalError:
+            if _leonardo_mask_is_incomplete(out, face_box)[0]:
+                raise leonardo.Failure("incomplete")
+        except leonardo.Cancelled:
             raise
-        except Exception as e:  # noqa: BLE001
-            _count_result("removebg_error")
+        except leonardo.Failure as failure:
+            code = failure.args[0] if failure.args[0] in _API_REASONS else "api"
+        except Exception:
+            code = "invalid"
+        else:
+            _count_result("leonardo_ok")
             if log:
-                log(t(f"  [i] remove.bg が使えませんでした（ローカルAIで続行）: {e}",
-                      f"  [i] remove.bg unavailable (using local AI): {e}", f'  [i] remove.bg kullanılamıyor (yerel yapay zekâ kullanılıyor): {e}'))
+                log(t("  [i] Leonardo.Ai の透過結果を採用", "  [i] Used Leonardo.Ai cutout", "  [i] Leonardo.Ai kesimi kullanıldı"))
+            return out
+        leonardo.check_cancel(cancel)
+        _count_result("api_" + code)
+        if log:
+            log(t("  [i] Leonardo.Ai → ローカル処理: ", "  [i] Leonardo.Ai → local: ",
+                  "  [i] Leonardo.Ai → yerel: ") + t(*_API_REASONS[code]))
     try:
-        return _remove_background_once(img, model_name, alpha_matting, log=log)
+        return _remove_background_once(img, model_name, alpha_matting, log=log, face_box=face_box)
     except Exception as e:  # noqa: BLE001
         msg = str(e)
         if ("llocate" in msg or "memory" in msg.lower()) and model_name != "u2net":
@@ -556,30 +567,6 @@ def remove_background(img, model_name, alpha_matting=False, log=None, removebg_k
                       "  [i] Out of memory; retrying with the lighter u2net model…", '  [i] Bellek yetersiz; daha hafif u2net modeliyle yeniden deneniyor…'))
             return _remove_background_once(img, "u2net", alpha_matting, max_side=1280, log=log)
         raise
-
-
-def _remove_background_removebg(img, api_key):
-    """remove.bg API（プレビュー解像度・無料枠は月50回）で背景除去。"""
-    import requests
-    from PIL import Image
-    work = img.convert("RGB")
-    # アップロードは大きすぎても無駄なので長辺1500pxまでに抑える
-    if max(work.size) > 1500:
-        r = 1500 / float(max(work.size))
-        work = work.resize((max(1, int(work.width * r)), max(1, int(work.height * r))),
-                           Image.LANCZOS)
-    buf = io.BytesIO()
-    work.save(buf, "JPEG", quality=95)
-    resp = requests.post(
-        "https://api.remove.bg/v1.0/removebg",
-        headers={"X-API-Key": api_key},
-        files={"image_file": ("image.jpg", buf.getvalue())},
-        data={"size": "preview"},
-        timeout=60,
-    )
-    if resp.status_code != 200:
-        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:120]}")
-    return Image.open(io.BytesIO(resp.content)).convert("RGBA")
 
 
 # CPU推論時に onnxruntime のメモリアリーナを切るモデル。
@@ -630,7 +617,8 @@ REMBG_DEVICE_CPU = "cpu"
 REMBG_DEVICE_DML = "dml"
 REMBG_DEVICES = (REMBG_DEVICE_CPU, REMBG_DEVICE_DML)
 # GPU（DirectML）に対応させるモデル（実機で確認済みの2つ）。それ以外のモデルは従来どおりCPUで処理する。
-DML_MODELS = ("birefnet-portrait", "birefnet-general-lite")
+TRIAL_MODELS = (hair.MODEL, "isnet-general-use")   # 画面で選べるモデル
+DML_MODELS = (hair.MODEL,)
 # 内蔵GPUと外部GPUがあるPCでは、高性能側（外部GPU）を選ばせる
 _DML_PROVIDER_OPTIONS = {"device_id": 0, "performance_preference": "high_performance",
                          "device_filter": "gpu"}
@@ -643,8 +631,9 @@ _DML_DISABLE_GRAPH_FUSION = True
 # 1024×1024のまま重みと計算をFP16にした検証済みモデルをEXEに同梱する（専用VRAM 9.9GB → 5.1GB、RTX 4080 SUPERで実測）。
 # CPUに切り替えるときは、従来どおり同じモデルのFP32版（~/.u2net）を使う。
 DML_FP16_MODELS = {
-    "birefnet-general-lite": ("birefnet-general-lite-fp16.onnx",
-                              "311cfd8088ee71224ba0687b00dfad1ed28fc05aae0ce64e87965cc3d4b29d6a"),
+    # scripts/make_fp16.py で birefnet-portrait から作ったもの。髪向けモデルのGPU処理では常に使う
+    hair.MODEL: ("birefnet-portrait-fp16.onnx",
+                 "275d462ac59e56632342a8c872ec7732eac5ab8ea65aa335c4a29499b4117e7b"),
 }
 _dml_fp16_checked = {}
 # FP16モデルを使えない理由の区分（"missing" 見つからない / "corrupt" 中身が違う / "load" 読み込めない）。
@@ -956,7 +945,7 @@ def _dml_fp16_model_path(model_name):
     """同梱のFP16モデルのパスと、使えない場合の理由。中身はSHA-256で確かめ、結果は記録する。"""
     if model_name in _dml_fp16_checked:
         return _dml_fp16_checked[model_name]
-    fname, sha = DML_FP16_MODELS[model_name]
+    fname, sha = DML_FP16_MODELS[hair.MODEL if model_name == hair.BASE else model_name]
     path = resource_path(fname)
     result = (None, f"{fname} not found")
     kind = "missing"
@@ -1052,24 +1041,16 @@ def _new_rembg_session_dml(model_name, precision="fp32"):
 # ----- テスト結果の共有（診断用）-----
 # 外部テスターが結果を貼り付けて共有するためのテキスト。専用の項目だけから組み立て、
 # 画像名・フォルダパス・Windowsユーザー名・APIキー・例外の生テキストは含めない。
-APP_BUILD_NOTE = ("DirectML GPU option, settings/diagnostics fixes, lasso collar selection, "
-                  "FP16 fallback / lasso / run result / shared log fixes (audit fix 4), "
-                  "preview stop / device record / all-failed fixes (fix 5), nothing-saved end state (fix 6), "
-                  "skip totals / nothing-saved wording (fix 7), status wrap / config.xml result (fix 8), config.xml outcome / cancel boundary (fix 9), "
-                  "output size chosen in the preview (size choice), "
-                  "every image saved from its own preview (each-save), "
-                  "parallel workers field removed (no-workers), "
-                  "next image prepared during the preview on CPU (prefetch)")
+APP_BUILD_NOTE = "Leonardo.Ai Sync / DirectML / FP16 / per-image preview / lasso / CPU prefetch / low-memory hair cutout trial"
 # 1回の「実行」の実績。設定値ではなく、実際に起きたことだけを数える。
 #   saved / failed / skipped … 画像ごとの結果（skipped には既存ファイル・ID重複などを含む）
 #   preview_skipped / preview_cancelled … プレビューで「スキップ」「キャンセル」した枚数（skipped の内数ではない）
-#   removebg_ok … remove.bg の切り抜きをそのまま使った枚数
-#   removebg_incomplete / removebg_error … remove.bg を試したがローカル背景透過で処理し直した枚数
+#   leonardo_ok = 採用した外部透過結果。api_* は固定の切替理由別の枚数。
 #   bg_already_cutout … 入力が透過済みのため背景透過を行わなかった枚数
 #   skipped_existing … skipped のうち、出力先に同じ名前のPNGがあったため処理しなかった枚数
 #   preview_aborted … プレビューを確認できないまま中止した画像（表示失敗・無操作・応答なしなど。利用者のキャンセルではない）
 _BATCH_STAT_KEYS = ("saved", "failed", "skipped", "preview_skipped", "preview_cancelled",
-                    "removebg_ok", "removebg_incomplete", "removebg_error", "bg_already_cutout",
+                    "leonardo_ok", "bg_already_cutout",
                     "skipped_existing", "preview_aborted")
 _batch_stats = {k: 0 for k in _BATCH_STAT_KEYS}
 # 処理を開始できなかった理由（区分）。開始できたときは None。
@@ -1506,9 +1487,9 @@ def collect_test_record(kind, opts, sampler):
         "sizes": [[w, h, n] for (w, h), n in sizes],     # 実際に保存したPNGの寸法と枚数
         "preview": bool(opts.get("_preview")),
         "preview_skipped": st.get("preview_skipped", 0), "preview_cancelled": st.get("preview_cancelled", 0),
-        "removebg": bool(opts.get("removebg_key")) and bool(opts.get("bg_removal")),
-        "removebg_ok": st.get("removebg_ok", 0), "removebg_incomplete": st.get("removebg_incomplete", 0),
-        "removebg_error": st.get("removebg_error", 0), "bg_already_cutout": st.get("bg_already_cutout", 0),
+        "leonardo": opts.get("leonardo_key") is not None and bool(opts.get("bg_removal")),
+        "leonardo_ok": st.get("leonardo_ok", 0), "api_reasons": _api_counts(st),
+        "bg_already_cutout": st.get("bg_already_cutout", 0),
         "models": models,
         "saved": st.get("saved", 0), "failed": st.get("failed", 0), "skipped": st.get("skipped", 0),
         "gpu_images": counts.get(REMBG_DEVICE_DML, 0), "cpu_images": counts.get(REMBG_DEVICE_CPU, 0),
@@ -1591,6 +1572,8 @@ def run_result_line(r):
     text = run_status_text(r) + "  |  " + run_counts_text(r)
     if r.get("config") is not None:
         text += "  |  config.xml: " + config_result_text(r)
+    if r.get("bg_removal") and r.get("status") != "not_started":
+        text += "  |  " + _routing_text(r)
     return text
 
 
@@ -1716,8 +1699,8 @@ def rembg_actual_text(r):
     if c:
         parts.append(t(f"CPU・FP32 {c} 枚", f"CPU FP32: {c}", f"CPU FP32: {c}"))
     if not parts:
-        return t("なし（今回は背景透過で処理した画像はありません）", "none (no image was processed by background removal this time)",
-                 "yok (bu sefer arka plan kaldırmayla işlenen görüntü yok)")
+        return t("なし（今回はローカル背景透過で処理した画像はありません）", "none (no image was processed by local background removal this time)",
+                 "yok (bu sefer yerel arka plan kaldırmayla işlenen görüntü yok)")
     return " / ".join(parts)
 
 
@@ -1758,13 +1741,13 @@ def cpu_reason_text(r):
                 f"GPU (DirectML) çıkarımı başarısız olduğu için işlemin ortasında CPU FP32'ye geçildi{code_txt}")
     if why is None:
         if g + c == 0:
-            return t("なし（今回は背景透過で処理した画像はありません）", "none (no image was processed by background removal this time)",
-                     "yok (bu sefer arka plan kaldırmayla işlenen görüntü yok)")
+            return t("なし（今回はローカル背景透過で処理した画像はありません）", "none (no image was processed by local background removal this time)",
+                     "yok (bu sefer yerel arka plan kaldırmayla işlenen görüntü yok)")
         return t("なし（CPUでは処理していません）", "none (nothing was processed on CPU)", "yok (CPU'da işlenen görüntü yok)")
     if g + c == 0:
-        why += t("（今回は背景透過で処理した画像が無いため、CPUで処理した画像は 0 枚）",
-                 " (no image was processed by background removal this time, so 0 images on CPU)",
-                 " (bu sefer arka plan kaldırmayla işlenen görüntü olmadığı için CPU'da 0 görüntü)")
+        why += t("（今回はローカル背景透過で処理した画像が無いため、CPUで処理した画像は 0 枚）",
+                 " (no image was processed by local background removal this time, so 0 images on CPU)",
+                 " (bu sefer yerel arka plan kaldırmayla işlenen görüntü olmadığı için CPU'da 0 görüntü)")
     return why
 
 
@@ -1799,7 +1782,7 @@ def format_test_results(records, include_pc=False):
                        "Images processed: none (stopped before processing any image)",
                        "İşlenen görüntü: yok (herhangi bir görüntü işlenmeden durdu)"))
             continue
-        if r.get("removebg") and r["bg_removal"]:
+        if r.get("leonardo") and r["bg_removal"]:
             dev_head = t("ローカル背景透過の処理先（選択）", "Local background removal device (selected)",
                          "Yerel arka plan kaldırma işlem birimi (seçilen)")
         else:
@@ -1817,16 +1800,7 @@ def format_test_results(records, include_pc=False):
                 used = t("なし（GPUで処理した画像なし）", "none (no image processed on GPU)", "yok (GPU'da işlenen görüntü yok)")
             L.append(t("使用したGPU", "GPU used", "Kullanılan GPU") + f": {used}")
         if r["bg_removal"]:
-            if r.get("removebg"):
-                rb_local = r["removebg_incomplete"] + r["removebg_error"]
-                L.append(t(f"remove.bg: 優先（そのまま使用 {r['removebg_ok']} 枚 / ローカルで再処理 {rb_local} 枚"
-                           f"：切り抜きが不完全 {r['removebg_incomplete']}・エラー {r['removebg_error']}）",
-                           f"remove.bg: preferred (used as is {r['removebg_ok']} / re-processed locally {rb_local}:"
-                           f" incomplete cutout {r['removebg_incomplete']}, error {r['removebg_error']})",
-                           f"remove.bg: öncelikli (olduğu gibi kullanılan {r['removebg_ok']} / yerelde yeniden işlenen {rb_local}:"
-                           f" eksik kesim {r['removebg_incomplete']}, hata {r['removebg_error']})"))
-            else:
-                L.append(t("remove.bg: 使用しない", "remove.bg: not used", "remove.bg: kullanılmadı"))
+            L.append(_routing_text(r))
             model_txt = r["model"]
             used = r.get("models") or {}
             if used and set(used) != {r["model"]}:
@@ -1834,7 +1808,7 @@ def format_test_results(records, include_pc=False):
                 model_txt += t(f"（実際: {actual} 枚）", f" (actual: {actual})", f" (gerçek: {actual})")
             L.append(t("背景モデル（ローカル）", "Background model (local)", "Arka plan modeli (yerel)") + f": {model_txt}")
             # 実績：実際に処理した処理先・精度・枚数だけ（GPUを選んでいても全件CPUなら「CPU・FP32」）
-            if r.get("removebg"):
+            if r.get("leonardo"):
                 act_head = t("ローカル背景透過の実績（処理先・精度・枚数）", "Local background removal, actual (device, precision, images)",
                              "Yerel arka plan kaldırma, gerçek (birim, hassasiyet, görüntü)")
             else:
@@ -1914,7 +1888,8 @@ def scrub_share_text(text, secrets=()):
     if len(user) >= 4:
         text = re.sub(r"(?<![0-9A-Za-z])" + re.escape(user) + r"(?![0-9A-Za-z])", "<hidden>", text,
                       flags=re.IGNORECASE)
-    return text
+    text = re.sub(r"(?i)https?://\S+|data:image/\S+|Bearer\s+\S+", "<hidden>", text)
+    return re.sub(r"[A-Za-z0-9+/=_-]{80,}", "<hidden>", text)
 
 
 def release_dml_sessions():
@@ -1939,24 +1914,24 @@ def release_dml_sessions():
     return count
 
 
-def begin_rembg_batch(device, model_name, log=None, fp16=False, removebg=False):
+def begin_rembg_batch(device, model_name, log=None, fp16=False, prefer_leonardo=False):
     """「実行」1回の最初に呼ぶ。実際に使う背景透過の処理先を決めてログに出す。
     画像は必ず1枚ずつ処理する（各画像をプレビューで確認する）ので、並列数は扱わない。
-    removebg=True（remove.bg を優先）のときは、CPU／GPU はローカル背景透過の処理先として
-    remove.bg が使えなかった画像と、切り抜きが不完全だった画像の再処理にだけ使う。"""
+    prefer_leonardo=True（Leonardo.Ai を優先）のときは、CPU／GPU はローカル背景透過の処理先として
+    Leonardo.Ai が使えなかった画像と、切り抜きが不完全だった画像の再処理にだけ使う。"""
     device = device if device in REMBG_DEVICES else REMBG_DEVICE_CPU
-    if removebg:
+    if prefer_leonardo:
         dev_ja, dev_en, dev_tr = ("ローカル背景透過の処理先", "Local background removal device",
                                   "Yerel arka plan kaldırma işlem birimi")
     else:
         dev_ja, dev_en, dev_tr = ("背景透過の処理先", "Background removal device", "Arka plan kaldırma işlem birimi")
-    if removebg and log:
-        log(t("[i] remove.bg を優先します。下の処理先（CPU／GPU）はローカル背景透過の処理先で、"
-              "remove.bg が使えなかった画像と、切り抜きが不完全だった画像の再処理に使います",
-              "[i] remove.bg comes first. The device below (CPU/GPU) is for local background removal, used only for "
-              "images remove.bg could not process and for re-processing incomplete remove.bg cutouts",
-              "[i] Önce remove.bg kullanılır. Aşağıdaki işlem birimi (CPU/GPU) yerel arka plan kaldırma içindir; yalnızca "
-              "remove.bg'nin işleyemediği görüntülerde ve eksik kesimlerin yeniden işlenmesinde kullanılır"))
+    if prefer_leonardo and log:
+        log(t("[i] Leonardo.Ai を優先します。下の処理先（CPU／GPU）はローカル背景透過の処理先で、"
+              "Leonardo.Ai が使えなかった画像と、切り抜きが不完全だった画像の再処理に使います",
+              "[i] Leonardo.Ai comes first. The device below (CPU/GPU) is for local background removal, used only for "
+              "images Leonardo.Ai could not process and for re-processing incomplete Leonardo.Ai cutouts",
+              "[i] Önce Leonardo.Ai kullanılır. Aşağıdaki işlem birimi (CPU/GPU) yerel arka plan kaldırma içindir; yalnızca "
+              "Leonardo.Ai'nin işleyemediği görüntülerde ve eksik kesimlerin yeniden işlenmesinde kullanılır"))
     use_dml = False
     cpu_reason = None
     if device == REMBG_DEVICE_DML:
@@ -2009,7 +1984,7 @@ def begin_rembg_batch(device, model_name, log=None, fp16=False, removebg=False):
     with _rembg_batch_lock:
         _rembg_batch.update(device=REMBG_DEVICE_DML if use_dml else REMBG_DEVICE_CPU,
                             dml_failed=False, counts={}, models={}, announced=set(), dml_fail=None,
-                            dml_name=None, dml_luid=None, fp16=use_fp16, removebg=bool(removebg),
+                            dml_name=None, dml_luid=None, fp16=use_fp16, leonardo=bool(prefer_leonardo),
                             fp16_requested=fp16_requested, fp16_fallback=fp16_fallback,
                             cpu_reason=cpu_reason)
     if use_dml:
@@ -2048,22 +2023,11 @@ def log_rembg_batch_summary(log):
         fail = _rembg_batch["dml_fail"]
         name = _rembg_batch["dml_name"]
         precision = "fp16" if _rembg_batch["fp16"] else "fp32"
-        removebg = bool(_rembg_batch.get("removebg"))
+        prefer_leonardo = bool(_rembg_batch.get("leonardo"))
         fp16_fb = _rembg_batch.get("fp16_fallback")
-    with _batch_stats_lock:
-        rb_ok = _batch_stats.get("removebg_ok", 0)
-        rb_inc = _batch_stats.get("removebg_incomplete", 0)
-        rb_err = _batch_stats.get("removebg_error", 0)
-    if log and (removebg or rb_ok or rb_inc or rb_err):
-        log(t(f"[i] remove.bg（このバッチ）: そのまま使用 {rb_ok} 枚 / ローカルで再処理 {rb_inc + rb_err} 枚"
-              f"（切り抜きが不完全 {rb_inc}・remove.bgのエラー {rb_err}）",
-              f"[i] remove.bg (this batch): used as is {rb_ok} / re-processed locally {rb_inc + rb_err}"
-              f" (incomplete cutout {rb_inc}, remove.bg error {rb_err})",
-              f"[i] remove.bg (bu toplu işlem): olduğu gibi kullanılan {rb_ok} / yerelde yeniden işlenen {rb_inc + rb_err}"
-              f" (eksik kesim {rb_inc}, remove.bg hatası {rb_err})"))
     if not counts or not log:
         return
-    if removebg:
+    if prefer_leonardo:
         head_ja = "ローカル背景透過の実行先（このバッチ）"
         head_en = "Local background removal ran on (this batch)"
         head_tr = "Yerel arka plan kaldırmanın çalıştığı birim (bu toplu işlem)"
@@ -2114,15 +2078,39 @@ def _rembg_effective_device(model_name):
     return REMBG_DEVICE_CPU
 
 
-def _get_rembg_session(model_name, device, precision="fp32"):
+_MODEL_DOWNLOAD_MB = {"birefnet-portrait": 970, "isnet-general-use": 180, "u2net": 180}
+
+
+def _log_model_download(name, log):
+    """モデルがまだ無く、これからダウンロードするときに案内を出す。出したら True。"""
+    try:
+        home = os.getenv("U2NET_HOME", os.path.join(os.getenv("XDG_DATA_HOME", "~"), ".u2net"))
+        if log is None or (Path(os.path.expanduser(home)) / f"{name}.onnx").is_file():
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    mb = _MODEL_DOWNLOAD_MB.get(name)
+    ja, en, tr = (f"（約{mb}MB）", f" (about {mb} MB)", f" (yaklaşık {mb} MB)") if mb else ("", "", "")
+    log(t(f"  [i] 初回のみ: {name} のモデルをダウンロードしています{ja}。終わるまでこのままお待ちください…",
+          f"  [i] First time only: downloading the {name} model{en}. Please wait…",
+          f"  [i] Yalnızca ilk sefer: {name} modeli indiriliyor{tr}. Lütfen bekleyin…"))
+    return True
+
+
+def _get_rembg_session(model_name, device, precision="fp32", log=None):
     key = (model_name, device) if precision == "fp32" else (model_name, device, precision)
     with _rembg_lock:
         sess = _rembg_sessions.get(key)
         if sess is None:
             if device == REMBG_DEVICE_DML:
-                sess = _new_rembg_session_dml(model_name, precision)
+                sess = _new_rembg_session_dml(hair.base(model_name), precision)
             else:
-                sess = _new_rembg_session(model_name)
+                downloading = _log_model_download(hair.base(model_name), log)
+                sess = _new_rembg_session(hair.base(model_name))
+                if downloading:
+                    log(t("  [i] モデルの準備ができました（次からはダウンロードしません）",
+                          "  [i] The model is ready (it will not be downloaded again)",
+                          "  [i] Model hazır (bir daha indirilmeyecek)"))
             _rembg_sessions[key] = sess
     return sess
 
@@ -2192,7 +2180,7 @@ def _note_rembg_use(model_name, device, sess, log):
               f"  [i] Arka plan kaldırma: {model_name}, {label} üzerinde çalışıyor (sağlayıcılar: {providers})"))
 
 
-def _remove_background_once(img, model_name, alpha_matting=False, max_side=1600, log=None):
+def _remove_background_once(img, model_name, alpha_matting=False, max_side=1600, log=None, face_box=None):
     from PIL import Image
     from rembg import remove
     device = _rembg_effective_device(model_name)
@@ -2210,7 +2198,33 @@ def _remove_background_once(img, model_name, alpha_matting=False, max_side=1600,
                             fp16_load=(precision == "fp16" and _is_model_load_error(e, err_text)))
             device = REMBG_DEVICE_CPU
     if sess is None:
-        sess = _get_rembg_session(model_name, REMBG_DEVICE_CPU)
+        sess = _get_rembg_session(model_name, REMBG_DEVICE_CPU, log=log)
+    if model_name == hair.MODEL:
+        if log and hair.head_box(face_box, img.size) is None:
+            log(t("  [i] 顔の位置が分からないため、頭の拡大処理なしで切り抜きます",
+                  "  [i] No face position; cutting out without the enlarged head pass",
+                  "  [i] Yüz konumu yok; büyütülmüş baş adımı olmadan kesiliyor"))
+        def body_mask(rgb):
+            return hair._mask(_get_rembg_session("isnet-general-use", REMBG_DEVICE_CPU, log=log), rgb)
+
+        def on_body(restored):
+            if log and restored:
+                log(t("  [i] 服が背景と一緒に消えたため、isnet-general-use で体の部分だけ補いました",
+                      "  [i] The body was lost with the background; restored it with isnet-general-use",
+                      "  [i] Gövde arka planla birlikte silindi; isnet-general-use ile geri getirildi"))
+            elif log:
+                log(t("  [!] 服が背景と一緒に消えている可能性があります。プレビューで確認してください",
+                      "  [!] The body may have been lost with the background. Check the preview",
+                      "  [!] Gövde arka planla birlikte silinmiş olabilir. Önizlemeyi kontrol edin"))
+        try:
+            out = hair.cutout(img, sess, face_box, body_mask, on_body)
+        except _DmlRunError as e:
+            _on_dml_failure(model_name, "run", str(e), log)
+            device = REMBG_DEVICE_CPU
+            sess = _get_rembg_session(model_name, REMBG_DEVICE_CPU, log=log)
+            out = hair.cutout(img, sess, face_box, body_mask, on_body)
+        _note_rembg_use(model_name, device, sess, log)
+        return out
     kw = {}
     if alpha_matting:
         kw = dict(alpha_matting=True,
@@ -2230,9 +2244,8 @@ def _remove_background_once(img, model_name, alpha_matting=False, max_side=1600,
     except _DmlRunError as e:
         _on_dml_failure(model_name, "run", str(e), log)
         device = REMBG_DEVICE_CPU
-        sess = _get_rembg_session(model_name, REMBG_DEVICE_CPU)
+        sess = _get_rembg_session(model_name, REMBG_DEVICE_CPU, log=log)
         out = remove(small, session=sess, **kw)
-    _note_rembg_use(model_name, device, sess, log)
     if not isinstance(out, Image.Image):
         out = Image.open(io.BytesIO(out))
     out = out.convert("RGBA")
@@ -2242,7 +2255,9 @@ def _remove_background_once(img, model_name, alpha_matting=False, max_side=1600,
         work.putalpha(alpha)
         out = work
     # 背景色の推定には「除去前」の画像を渡す（rembg は透明部のRGBを0にするため）
-    return _defringe(out, src=img)
+    out = _defringe(out, src=img)
+    _note_rembg_use(model_name, device, sess, log)
+    return out
 
 
 def _defringe(img, src=None):
@@ -2401,7 +2416,9 @@ def _get_yunet(log):
                 log(t("  [i] 顔検出モデル(.onnx)が見つかりません。簡易検出で続行します。",
                       "  [i] Face model (.onnx) not found. Using basic detection.", '  [i] Yüz modeli (.onnx) bulunamadı. Temel algılama kullanılıyor.'))
                 return None
-            _yunet = cv2.FaceDetectorYN.create(path, "", (320, 320), 0.6, 0.3, 5000)
+            import numpy as np
+            _yunet = cv2.FaceDetectorYN.create("onnx", np.frombuffer(Path(path).read_bytes(), np.uint8),
+                                               np.empty(0, np.uint8), (320, 320), 0.6, 0.3, 5000)
             log(t("  [i] 高精度の顔検出（YuNet）を使用します。",
                   "  [i] Using high-accuracy face detection (YuNet).", '  [i] Yüksek doğruluklu yüz algılama (YuNet) kullanılıyor.'))
         except Exception as e:  # noqa: BLE001
@@ -3263,6 +3280,16 @@ def crop_around_face(img, box, size_factor, neck, log=None,
                 log(t(f"  [i] 顎下の余白を詰めました: {shift:.0f}px",
                       f"  [i] Tightened the space below the chin by {shift:.0f}px", f'  [i] Çene altındaki boşluk {shift:.0f} piksel azaltıldı'))
 
+    crown = _silhouette_top_y(img, x + w * 0.15, x + w * 0.85)
+    if crown is not None and crown > 1 and crown - top < (bottom - top) * CROWN_MARGIN / 2:
+        old_h = bottom - top
+        new_h = min((bottom - crown) / (1 - CROWN_MARGIN), size_factor * h * 1.8)
+        if new_h > old_h:
+            top = bottom - new_h
+            if log is not None:
+                log(t(f"  [i] 頭のてっぺんが入るよう枠を上に広げました: {old_h:.0f} -> {new_h:.0f}px",
+                      f"  [i] Extended the frame upwards to fit the top of the head: {old_h:.0f} -> {new_h:.0f}px",
+                      f"  [i] Başın üstü sığsın diye çerçeve yukarı genişletildi: {old_h:.0f} -> {new_h:.0f} piksel"))
     top = int(round(top))
     side = max(1, int(round(bottom - top)))
     # 透過があるなら、頭のシルエット中心で左右を取り直す（見切れ防止）。
@@ -3991,7 +4018,12 @@ def process_one(path, out_path, opts, log, item_key=None, next_item=None):
     if pf is not None and item_key is not None:
         prep = pf.take(item_key, log)
     if prep is None:
-        prep = _prepare_one(path, opts, log)
+        try:
+            prep = _prepare_one(path, opts, log)
+        except leonardo.Cancelled:
+            return "interrupted"
+    if opts.get("_cancel") is not None and opts["_cancel"].is_set():
+        return "interrupted"
     return _finish_one(prep, out_path, opts, log, pf, next_item)
 
 
@@ -4034,7 +4066,7 @@ def _prepare_one(path, opts, log):
             _set_stage("bg")
             img = remove_background(img, opts.get("rembg_model", "isnet-general-use"),
                                     alpha_matting=opts.get("alpha_matting", False), log=log,
-                                    removebg_key=opts.get("removebg_key"),
+                                    leonardo_key=opts.get("leonardo_key"), cancel=opts.get("_cancel"),
                                     face_box=det[0] if det is not None else None)
 
     # --- 3. 顔トリミング（ここで透過が使えるのでシルエット基準の水平補正が効く）---
@@ -4330,7 +4362,8 @@ def _run_subfolder_mode(subdirs, out_dir, opts, log, progress):
             _count_failure(e)
             res = False
         ok = res is True
-        _count_result(_outcome_kind(res))
+        if res != "interrupted":
+            _count_result(_outcome_kind(res))
         with done_lock:
             done[0] += 1
             if progress: progress(done[0], total)
@@ -4413,7 +4446,8 @@ def _run_uid_list(files, uid_list, out_dir, opts, log, progress, require_digits=
             _count_failure(e)
             res = False
         ok = res is True
-        _count_result(_outcome_kind(res))
+        if res != "interrupted":
+            _count_result(_outcome_kind(res))
         with done_lock:
             done[0] += 1
             if progress: progress(done[0], total)
@@ -4521,7 +4555,8 @@ def _run_ocr_mode(files, out_dir, opts, log, progress):
             _count_failure(e)
             res = False
         ok = res is True
-        _count_result(_outcome_kind(res))
+        if res != "interrupted":
+            _count_result(_outcome_kind(res))
         with done_lock:
             done[0] += 1
             if progress: progress(done[0], total)
@@ -4604,6 +4639,14 @@ def _finish(uids, out_dir, opts, log):
     else:
         status = zero_saved_status(zero_rec) or "done"
     end_rec = dict(zero_rec, status=status, preview_abort=abort_kind, config=cfg_res)
+    if opts.get("bg_removal"):
+        with _rembg_batch_lock:
+            counts = dict(_rembg_batch["counts"])
+            fp16 = _rembg_batch["fp16"]
+        with _batch_stats_lock:
+            end_rec.update(bg_removal=True, leonardo_ok=_batch_stats.get("leonardo_ok", 0),
+                           api_reasons=_api_counts(_batch_stats), fp16=fp16,
+                           cpu_images=counts.get(REMBG_DEVICE_CPU, 0), gpu_images=counts.get(REMBG_DEVICE_DML, 0))
     warn = status in ("stopped", "all_failed", "failed_skipped") or (cfg_res or {}).get("result") == "failed"
     log(("\n[!] " if warn else "\n") + run_result_line(end_rec) + f" -> {out_dir}")
     # ログファイルを保存
@@ -4686,15 +4729,16 @@ LEGACY_ZOOM_TO_SIZE = {0: 1.37, 1: 1.25}
 
 
 class App(tk.Tk):
-    SETTINGS_PATH = Path.home() / ".fm_face_processor.json"
+    SETTINGS_PATH = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent) / "hair_trial_settings.json"
 
     def __init__(self):
         set_windows_app_id()
+        hidpi.enable()
         super().__init__()
         set_app_icon(self)
         self.title(f"FM Face Processor {APP_VERSION}")
-        self.geometry("720x800")
-        self.minsize(560, 520)
+        self.geometry(hidpi.scale_size("720x800"))
+        self.minsize(hidpi.px(560), hidpi.px(520))
         self.q = queue.Queue()
         self.mode = "dark"
         # lang_pref は設定値（ja / en / tr / system）、lang は実際に表示する言語。
@@ -4760,10 +4804,10 @@ class App(tk.Tk):
         self.newgen_var = tk.BooleanVar(value=False)
         self.lowpower_var = tk.BooleanVar(value=False)
         self.save_log_var = tk.BooleanVar(value=True)
-        self.removebg_var = tk.StringVar(value="")
-        self.use_removebg_var = tk.BooleanVar(value=False)
+        self.leonardo_var = tk.StringVar(value="")
+        self.use_leonardo_var = tk.BooleanVar(value=False)
         for var in (self.facecrop_var, self.upscale_var, self.scale_var, self.cfg_var, self.bg_var,
-                    self.use_removebg_var, self.removebg_var):
+                    self.use_leonardo_var, self.leonardo_var):
             var.trace_add("write", lambda *_: self._sync_dependencies())
         self.ow_var = tk.BooleanVar(value=False)
         self.debug_var = tk.BooleanVar(value=False)
@@ -4799,7 +4843,7 @@ class App(tk.Tk):
             "append": self.append_var.get(), "newgen": self.newgen_var.get(),
             "lowpower": self.lowpower_var.get(),
             "save_log": self.save_log_var.get(),
-            "use_removebg": self.use_removebg_var.get(),
+            "use_leonardo": self.use_leonardo_var.get(),
             "overwrite": self.ow_var.get(),
             "debug": self.debug_var.get(),
             "show_advanced": self.advanced_var.get(),
@@ -4807,14 +4851,14 @@ class App(tk.Tk):
         }
         try:
             if self.state() == "normal":
-                settings["window_size"] = f"{self.winfo_width()}x{self.winfo_height()}"
+                settings["window_size"] = hidpi.scale_size(f"{self.winfo_width()}x{self.winfo_height()}", up=False)
         except Exception:  # noqa: BLE001
             pass
         # APIキーはこのPC内の設定ファイルだけに保存する。
         # 空欄で保存した場合は、旧版が保存したキーを勝手に削除しない。
-        removebg_key = self.removebg_var.get().strip()
-        if removebg_key:
-            settings["removebg_key"] = removebg_key
+        leonardo_key = self.leonardo_var.get().strip()
+        if leonardo_key:
+            settings["leonardo_key"] = leonardo_key
         # 旧版の "size"・"preview"・"workers" は使わないが、消さずに読んだときの値のまま残す（旧版で開いても値が変わらない）
         for key, value in self._legacy_settings.items():
             settings.setdefault(key, value)
@@ -4831,12 +4875,10 @@ class App(tk.Tk):
         # 値をそのまま信用すると、ウィンドウが出る前に落ちて起動不能になる。
         if not isinstance(d, dict):
             return
-        # 旧版を含むremove.bg認証項目は本人のPC内だけで再利用する。
-        # 値は画面上では伏せ字のまま表示し、配布物には含めない。
-        for value in _legacy_removebg_secret_items(d).values():
-            if isinstance(value, str) and value.strip():
-                self.removebg_var.set(value.strip())
-                break
+        # Only an explicit Leonardo opt-in and a separate key may enable uploads.
+        self.use_leonardo_var.set(d.get("use_leonardo") is True)
+        key = d.get("leonardo_key")
+        self.leonardo_var.set(key.strip() if isinstance(key, str) else "")
         if d.get("mode") in ("dark", "light"):
             self.mode = d["mode"]
         # 手動で選んだ言語（既存の設定ファイルを含む）を優先する。
@@ -4848,7 +4890,7 @@ class App(tk.Tk):
         if isinstance(window_size, str) and re.fullmatch(r"\d{3,4}x\d{3,4}", window_size):
             self.saved_window_size = window_size
             try:
-                self.geometry(window_size)
+                self.geometry(hidpi.scale_size(window_size))
             except Exception:  # noqa: BLE001
                 pass
         # 旧形式（プリセット番号）からの移行
@@ -4874,7 +4916,6 @@ class App(tk.Tk):
             ("model",       self.model_var),
             ("face_size",   self.face_size_var),
             ("scale",       self.scale_var),
-            ("use_removebg", self.use_removebg_var),
             ("matting",     self.matting_var),
             ("ocr",         self.ocr_var),
             ("facecrop",    self.facecrop_var),
@@ -4895,6 +4936,8 @@ class App(tk.Tk):
                 var.set(d.get(key, var.get()))
             except Exception:  # noqa: BLE001
                 pass
+        if self.model_var.get() not in TRIAL_MODELS:
+            self.model_var.set(hair.MODEL)      # 選択肢から外したモデルが設定に残っている場合
 
     def _save_settings(self):
         try:
@@ -4921,6 +4964,7 @@ class App(tk.Tk):
         """frame の子を作成順に横へ並べ、frame の幅に入りきらない分は次の行へ折り返す。"""
         # grid だと折り返した行どうしで列幅がそろって隙間ができるので、place で行ごとに詰めて置く
         state = {"layout": None}
+        gap, pady = hidpi.px(gap), hidpi.px(pady)      # place で置くので、ここで倍率を掛ける
 
         def relayout(width=None):
             if width is None:
@@ -4970,7 +5014,7 @@ class App(tk.Tk):
             pairs, rest = kids[:n_pairs], kids[n_pairs:]
             col0 = max((w.winfo_reqwidth() for w in pairs[0::2]), default=0)
             col1 = max((w.winfo_reqwidth() for w in pairs[1::2]), default=0)
-            cols = 2 if col0 + gap + col1 <= width else 1
+            cols = 2 if col0 + hidpi.px(gap) + col1 <= width else 1
             if cols == state["cols"]:
                 return
             state["cols"] = cols
@@ -5032,7 +5076,18 @@ class App(tk.Tk):
             gpu = self.rembg_device_var.get() == REMBG_DEVICE_DML and bool(self.bg_var.get())
             model = self.model_var.get()
             anchor = self._device_anchor
-            if gpu:
+            self._dep_check(self._matting_chk, self.matting_var, bool(self.bg_var.get()) and model != hair.MODEL)
+            if model == hair.MODEL and bool(self.bg_var.get()):
+                if gpu:
+                    hint.configure(text=t("髪をきれいに抜くモデル。高性能GPU向け（専用VRAMを約7.2GB使用）。RTX 4080 SUPER（16GB）で動作確認済み",
+                                          "Best for hair. For high-performance GPUs (uses about 7.2 GB of VRAM). Tested on RTX 4080 SUPER (16 GB).",
+                                          "Saç için en iyisi. Yüksek performanslı GPU'lar için (yaklaşık 7,2 GB VRAM kullanır). RTX 4080 SUPER (16 GB) ile test edildi."))
+                else:
+                    hint.configure(text=t("髪をきれいに抜くモデル。CPUでは遅く、空きRAM約8GBと、初回に約970MBのダウンロードが必要です。CPUなら isnet-general-use がおすすめです",
+                                          "Best for hair. Slow on CPU: needs about 8 GB of free RAM and a 970 MB download the first time. On CPU, isnet-general-use is recommended.",
+                                          "Saç için en iyisi. CPU'da yavaştır: yaklaşık 8 GB boş RAM ve ilk seferde 970 MB indirme gerekir. CPU için isnet-general-use önerilir."))
+                hint.pack(fill="x", pady=(0, 4), before=anchor)
+            elif gpu:
                 if model in DML_MODELS:
                     text = t("高性能GPU向け。RTX 4080 SUPER（16GB）で動作確認済み",
                              "For high-performance GPUs. Tested on RTX 4080 SUPER (16 GB).",
@@ -5046,7 +5101,7 @@ class App(tk.Tk):
                 hint.pack(fill="x", pady=(0, 4), before=anchor)
             else:
                 hint.pack_forget()
-            if gpu and model in DML_FP16_MODELS:
+            if gpu and model in DML_FP16_MODELS and model != hair.MODEL:
                 self._fp16_row.pack(fill="x", pady=(0, 4), before=anchor)
             else:
                 self._fp16_row.pack_forget()
@@ -5054,8 +5109,8 @@ class App(tk.Tk):
         except Exception:  # noqa: BLE001
             pass
 
-    def _on_removebg_toggle(self):
-        """remove.bg チェックボックスのトグル：キー入力欄・案内の表示を切り替える"""
+    def _on_leonardo_toggle(self):
+        """Leonardo.Ai チェックボックスのトグル：キー入力欄・案内の表示を切り替える"""
         self._sync_dependencies()
 
     def _dep_check(self, chk, real_var, active):
@@ -5103,8 +5158,8 @@ class App(tk.Tk):
         - 顔トリミングがオフ → 顔を検出しないので、自動水平補正と顔サイズは使われない
         - 拡大がオフ（または倍率1以下）→ 拡大しないので、AI高画質化は使われない（倍率欄は拡大オフで無効）
         - config.xml を作らない → 「config.xml に書き足す」は使われない
-        - 背景透過がオフ → 背景モデル・髪のフチ・処理先・FP16・remove.bg は使われない
-        - remove.bg を優先 → CPU／GPU は「ローカル背景透過の処理先」。いつ使うかを案内に出す"""
+        - 背景透過がオフ → 背景モデル・髪のフチ・処理先・FP16・Leonardo.Ai は使われない
+        - Leonardo.Ai を優先 → CPU／GPU は「ローカル背景透過の処理先」。いつ使うかを案内に出す"""
         try:
             ai_chk = getattr(self, "_ai_chk", None)
             if ai_chk is None or not ai_chk.winfo_exists():
@@ -5117,24 +5172,24 @@ class App(tk.Tk):
                 scale_ok = True   # 入力途中（空欄など）は判断しない
             bg = bool(self.bg_var.get())
             cfg = bool(self.cfg_var.get())
-            use_rb = bool(self.use_removebg_var.get())
-            has_key = bool(self.removebg_var.get().strip())
+            use_api = bool(self.use_leonardo_var.get())
+            has_key = bool(self.leonardo_var.get().strip())
 
             self._dep_check(self._auto_level_chk, self.auto_level_var, face)
             self._dep_widget(self._face_size_entry, face)
             self._dep_widget(self._scale_entry, up)
             self._dep_check(ai_chk, self.ai_var, up and scale_ok)
             self._dep_check(self._append_chk, self.append_var, cfg)
-            self._dep_check(self._matting_chk, self.matting_var, bg)
-            self._dep_check(self._removebg_chk, self.use_removebg_var, bg)
+            self._dep_check(self._matting_chk, self.matting_var, bg and self.model_var.get() != hair.MODEL)
+            self._dep_check(self._leonardo_chk, self.use_leonardo_var, bg)
             self._dep_check(self._fp16_chk, self.dml_fp16_var, bg)
             for rb in self._device_radios:
                 self._dep_widget(rb, bg)
             self._dep_widget(self._model_combo, bg, enabled_state="readonly")
 
-            # remove.bg のキー入力欄（before を指定しないと pack 順の末尾に移動してしまう）
+            # Leonardo.Ai のキー入力欄（before を指定しないと pack 順の末尾に移動してしまう）
             keyrow = self._apikey_frame
-            if bg and use_rb:
+            if bg and use_api:
                 if not keyrow.winfo_manager():
                     ref = getattr(self, "_advanced_checks_frame", None)
                     if ref is not None and ref.winfo_exists():
@@ -5144,27 +5199,21 @@ class App(tk.Tk):
             else:
                 keyrow.pack_forget()
 
-            rb_first = bg and use_rb and has_key
+            api_first = bg and use_api and has_key
             self._device_lbl.configure(text=(
                 t("ローカル背景透過の処理先", "Local background removal device",
-                  "Yerel arka plan kaldırma işlem birimi") if rb_first else
+                  "Yerel arka plan kaldırma işlem birimi") if api_first else
                 t("背景透過の処理先", "Background removal device", "Arka plan kaldırma işlem birimi")))
-            hint = self._removebg_hint
-            if bg and use_rb:
+            hint = self._leonardo_hint
+            if bg and use_api:
                 if has_key:
-                    text = t("remove.bg を優先します。上のCPU／GPUはローカル背景透過の処理先で、"
-                             "remove.bg が使えなかった画像（通信やキーのエラー）と、切り抜きが不完全だった画像の再処理に使います。"
-                             "背景モデルと髪のフチの設定も、このローカル処理にだけ使います。",
-                             "remove.bg comes first. The CPU/GPU above is for local background removal, used only for images "
-                             "remove.bg could not process (network or key errors) and to re-process incomplete cutouts. "
-                             "The background model and hair-edge settings also apply only to this local processing.",
-                             "Önce remove.bg kullanılır. Yukarıdaki CPU/GPU yerel arka plan kaldırma içindir; yalnızca remove.bg'nin "
-                             "işleyemediği görüntülerde (ağ veya anahtar hataları) ve eksik kesimlerin yeniden işlenmesinde kullanılır. "
-                             "Arka plan modeli ve saç kenarı ayarları da yalnızca bu yerel işlemde kullanılır.")
+                    text = t("有料APIに顔画像を送信します。失敗時やサイズ超過時は上のCPU／GPUとローカルモデルを使います。保存しなくても課金される場合があります。",
+                             "Face images are sent to the paid API. Failures or oversized images use the local CPU/GPU and model. Charges may apply even if you skip saving.",
+                             "Yüz görüntüleri ücretli API’ye gönderilir. Hata veya boyut aşımında yerel CPU/GPU ve model kullanılır. Kaydetmeseniz de ücret alınabilir.")
                 else:
-                    text = t("APIキーが未入力のため remove.bg は使われません。すべて上のCPU／GPUで処理します。",
-                             "No API key is entered, so remove.bg is not used. All images are processed on the CPU/GPU above.",
-                             "API anahtarı girilmediği için remove.bg kullanılmaz. Tüm görüntüler yukarıdaki CPU/GPU'da işlenir.")
+                    text = t("APIキーが未入力のため Leonardo.Ai は使われません。すべて上のCPU／GPUで処理します。",
+                             "No API key is entered, so Leonardo.Ai is not used. All images are processed on the CPU/GPU above.",
+                             "API anahtarı girilmediği için Leonardo.Ai kullanılmaz. Tüm görüntüler yukarıdaki CPU/GPU'da işlenir.")
                 hint.configure(text=text)
                 if not hint.winfo_manager():
                     hint.pack(fill="x", pady=(0, 4), after=self._device_anchor)
@@ -5284,8 +5333,8 @@ class App(tk.Tk):
         self._help_window = win
         set_app_icon(win)
         win.title(t("使い方：IDの指定", "Quick guide: providing an ID", 'Hızlı rehber: ID belirtme'))
-        win.geometry("560x520")
-        win.minsize(440, 400)
+        win.geometry(hidpi.scale_size("560x520"))
+        win.minsize(hidpi.px(440), hidpi.px(400))
         win.transient(self)
 
         body = ttk.Frame(win, padding=16)
@@ -5307,7 +5356,7 @@ class App(tk.Tk):
                 "選手またはスタッフのプロフィールを開き、IDが見えるスクリーンショットと顔写真を同じ入力フォルダへ入れてください。",
                 "In FM Preferences, search for 'ID' and enable the option that shows screen IDs for skinning. "
                 "Open the player or staff profile, then put a screenshot showing the ID and the face photo in the same input folder.", 'FM Tercihleri’nde “ID”yi arayın ve arayüz tasarımı için ekran ID’lerini gösteren seçeneği etkinleştirin. Oyuncu veya personel profilini açın, ardından ID’nin göründüğü bir ekran görüntüsünü ve yüz fotoğrafını aynı girdi klasörüne koyun.'),
-            wraplength=500,
+            wraplength=hidpi.px(500),
             justify="left").pack(fill="x", anchor="w")
 
         sample = ttk.LabelFrame(
@@ -5334,14 +5383,14 @@ class App(tk.Tk):
             text=t(
                 "「IDを自動で読み取る」をOFFにし、顔写真のファイル名を人物IDにします。\n例：2000468148.jpg",
                 "Turn off 'Auto-read ID' and rename the face photo to the person's ID.\nExample: 2000468148.jpg", '“ID’yi otomatik oku” seçeneğini kapatın ve yüz fotoğrafının adını kişinin ID’siyle değiştirin.\nÖrnek: 2000468148.jpg'),
-            wraplength=500,
+            wraplength=hidpi.px(500),
             justify="left").pack(fill="x", anchor="w")
 
         ttk.Label(
             body,
             text=t("入力と出力には別々のフォルダを選び、準備できたら「実行」を押します。",
                    "Choose separate input and output folders, then click Run.", 'Girdi ve çıktı için ayrı klasörler seçin, ardından Başlat’a tıklayın.'),
-            wraplength=500,
+            wraplength=hidpi.px(500),
             justify="left").pack(fill="x", anchor="w", pady=(0, 10))
 
         buttons = ttk.Frame(body)
@@ -5492,16 +5541,15 @@ class App(tk.Tk):
         g = ttk.Frame(row2)
         ttk.Label(g, text=t("背景モデル", "BG model", 'Arka plan modeli')).pack(side="left")
         self._model_combo = ttk.Combobox(
-            g, textvariable=self.model_var, width=18, state="readonly",
-            values=["isnet-general-use", "birefnet-general", "birefnet-general-lite",
-                    "birefnet-portrait", "u2net_human_seg", "u2net"])
+            g, textvariable=self.model_var, width=22, state="readonly",
+            values=list(TRIAL_MODELS))
         self._model_combo.pack(side="left", padx=(6, 0))
         self._matting_chk = ttk.Checkbutton(
             row2, text=t("髪のフチをなめらかにする", "Smooth hair edges (alpha matting)", 'Saç kenarlarını yumuşat (alpha matting)'),
             variable=self.matting_var)
         self._flow(row2, gap=16)
         row2d = ttk.Frame(advanced); row2d.pack(fill="x", pady=(0, 4))
-        # remove.bg を優先するときは「ローカル背景透過の処理先」と表示する（_sync_dependencies）
+        # Leonardo.Ai を優先するときは「ローカル背景透過の処理先」と表示する（_sync_dependencies）
         self._device_lbl = ttk.Label(row2d, text=t("背景透過の処理先", "Background removal device",
                                                    "Arka plan kaldırma işlem birimi"))
         self._device_lbl.pack(side="left")
@@ -5524,19 +5572,19 @@ class App(tk.Tk):
                                     text=t("VRAMの使用量を減らします", "Uses less VRAM", "Daha az VRAM kullanır"))
         self._flow(row2e, gap=8)
         self._device_anchor = row2b = ttk.Frame(advanced); row2b.pack(fill="x", pady=(0, 4))
-        self._removebg_chk = ttk.Checkbutton(
-            row2b, text=t("remove.bg API を使う（画像を外部送信）",
-                          "Use remove.bg API (uploads the image)", 'remove.bg API kullan (görüntüyü dışarı yükler)'),
-            variable=self.use_removebg_var, command=self._on_removebg_toggle)
-        self._removebg_chk.pack(side="left")
-        # remove.bg を優先するとき、CPU／GPU がいつ使われるかを示す案内（_sync_dependencies で文面と表示を切り替え）
-        self._removebg_hint = self._wrap_label(advanced)
+        self._leonardo_chk = ttk.Checkbutton(
+            row2b, text=t("Leonardo.Ai APIを使う（有料・画像を外部送信）",
+                          "Use Leonardo.Ai API (paid, uploads images)", "Leonardo.Ai API kullan (ücretli, görüntüleri gönderir)"),
+            variable=self.use_leonardo_var, command=self._on_leonardo_toggle)
+        self._leonardo_chk.pack(side="left")
+        # Leonardo.Ai を優先するとき、CPU／GPU がいつ使われるかを示す案内（_sync_dependencies で文面と表示を切り替え）
+        self._leonardo_hint = self._wrap_label(advanced)
 
         self._apikey_frame = rowk = ttk.Frame(advanced)
-        ttk.Label(rowk, text=t("remove.bg APIキー（このPC内だけに保存）",
-                               "remove.bg API key (saved only on this PC)", 'remove.bg API anahtarı (yalnızca bu bilgisayarda saklanır)'))
+        ttk.Label(rowk, text=t("Leonardo.Ai APIキー（このPC内だけに保存）",
+                               "Leonardo.Ai API key (saved only on this PC)", 'Leonardo.Ai API anahtarı (yalnızca bu bilgisayarda saklanır)'))
         g = ttk.Frame(rowk)
-        self._apikey_entry = ttk.Entry(g, textvariable=self.removebg_var, width=24, show="●")
+        self._apikey_entry = ttk.Entry(g, textvariable=self.leonardo_var, width=24, show="●")
         self._apikey_entry.pack(side="left")
         self._apikey_show = tk.BooleanVar(value=False)
         def _toggle_key():
@@ -5666,7 +5714,7 @@ class App(tk.Tk):
 
     def _share_text(self, recs, include_pc):
         """共有本文。APIキーと入出力フォルダのパスは、万一混ざっていても伏せる。"""
-        secrets = [self.removebg_var.get().strip(), self.in_var.get().strip(), self.out_var.get().strip()]
+        secrets = [self.leonardo_var.get().strip(), self.in_var.get().strip(), self.out_var.get().strip()]
         for p in (self.in_var.get().strip(), self.out_var.get().strip()):
             if p:
                 try:
@@ -5707,7 +5755,7 @@ class App(tk.Tk):
                                "your user name, API keys or the date and time of the run.",
                                "Aşağıdaki metin kopyalanacak. Görüntü adları, klasör yolları, kullanıcı adınız, "
                                "API anahtarları ve çalıştırma tarihi/saati dahil değildir."),
-                  wraplength=560, justify="left").pack(fill="x", anchor="w", pady=(0, 8))
+                  wraplength=hidpi.px(560), justify="left").pack(fill="x", anchor="w", pady=(0, 8))
         pc_var = tk.BooleanVar(value=False)       # 開くたびにオフ
         txt_frame = ttk.Frame(body)
         txt_frame.pack(fill="both", expand=True)
@@ -5766,9 +5814,6 @@ class App(tk.Tk):
         win.protocol("WM_DELETE_WINDOW", close)
         win.bind("<Escape>", lambda _e: close())
         refresh()
-        # 自動検証用に操作を参照できるようにする（画面の動作には影響しない）
-        win._fm_share = {"pc_var": pc_var, "refresh": refresh, "text": widget_text, "widget_text": widget_text,
-                         "copy": do_copy, "cancel": close, "text_widget": txt}
         win.update_idletasks()
         try:
             x = self.winfo_rootx() + max(0, (self.winfo_width() - win.winfo_reqwidth()) // 2)
@@ -5788,6 +5833,8 @@ class App(tk.Tk):
 
         def notes():
             out = []
+            if rec.get("bg_removal") and rec.get("status") != "not_started":
+                out.append(_routing_text(rec))
             cf = rec.get("config") or {}
             if cf.get("result") == "failed":
                 why = config_error_reason(cf.get("error"))
@@ -5826,7 +5873,7 @@ class App(tk.Tk):
             if fb:
                 why = fp16_fallback_reason(fb)
                 if g + c == 0:
-                    if rec.get("removebg"):
+                    if rec.get("leonardo"):
                         head = t("ローカル背景透過の処理先", "The local background removal device", "Yerel arka plan kaldırma birimi")
                     else:
                         head = t("背景透過の処理先", "The background removal device", "Arka plan kaldırma birimi")
@@ -5834,17 +5881,17 @@ class App(tk.Tk):
                                         f" was switched to CPU (FP32) ({why}; GPU FP32 was not used; 0 images were processed on CPU)",
                                         f" CPU'ya (FP32) geçirildi ({why}; GPU FP32 kullanılmadı; CPU'da 0 görüntü işlendi)"))
                 else:
-                    out.append(t(f"背景透過は CPU・FP32 で処理しました（{why}ため。GPU・FP32は使っていません）",
-                                 f"Background removal ran on CPU (FP32) ({why}; GPU FP32 was not used)",
-                                 f"Arka plan kaldırma CPU'da (FP32) yapıldı ({why}; GPU FP32 kullanılmadı)"))
+                    out.append(t(f"ローカル背景透過は CPU・FP32 で処理しました（{why}ため。GPU・FP32は使っていません）",
+                                 f"Local background removal ran on CPU (FP32) ({why}; GPU FP32 was not used)",
+                                 f"Yerel arka plan kaldırma CPU'da (FP32) yapıldı ({why}; GPU FP32 kullanılmadı)"))
             elif rec.get("kind") == "gpu" and rec.get("cpu_reason") == "dml_unavailable":
                 if g + c == 0:
                     out.append(t("GPU（DirectML）を利用できないため、背景透過の処理先を CPU・FP32 にしました（CPUで処理した画像 0 枚）",
                                  "GPU (DirectML) is not available, so background removal was set to CPU (FP32) (0 images processed on CPU)",
                                  "GPU (DirectML) kullanılamadığı için arka plan kaldırma CPU'ya (FP32) ayarlandı (CPU'da 0 görüntü işlendi)"))
                 else:
-                    out.append(t(f"GPU（DirectML）を利用できないため、背景透過は CPU・FP32 で処理しました（CPU {c} 枚）",
-                                 f"GPU (DirectML) is not available, so background removal ran on CPU (FP32) (CPU {c} images)",
+                    out.append(t(f"GPU（DirectML）を利用できないため、ローカル背景透過は CPU・FP32 で処理しました（CPU {c} 枚）",
+                                 f"GPU (DirectML) is not available, so local background removal ran on CPU (FP32) (CPU {c} images)",
                                  f"GPU (DirectML) kullanılamadığı için arka plan kaldırma CPU'da (FP32) yapıldı (CPU {c} görüntü)"))
             elif rec.get("kind") == "gpu" and rec.get("fallback"):
                 if (rec["fallback"] or {}).get("stage") == "init":
@@ -5857,6 +5904,8 @@ class App(tk.Tk):
             return out
 
         def short_note():
+            if rec.get("leonardo") or not rec.get("cpu_images"):
+                return ""
             if rec.get("fp16_fallback"):
                 return t("  |  背景透過: CPU・FP32（FP16を使えないため）", "  |  Background removal: CPU (FP32; FP16 unavailable)",
                          "  |  Arka plan kaldırma: CPU (FP32; FP16 kullanılamıyor)")
@@ -6036,6 +6085,7 @@ class App(tk.Tk):
     def apply_theme(self, mode):
         self.mode = mode
         if HAS_SVTTK:
+            hidpi.scale_theme(sv_ttk)
             sv_ttk.set_theme(mode)
         else:
             self._apply_clam("dark" if mode == "dark" else "light")
@@ -6625,16 +6675,16 @@ class App(tk.Tk):
             screen_w, screen_h = 1280, 900
         # 画像以外（ボタン・回転・案内文）に約500pxを残す。表示倍率125%の
         # 1920×1080 では画面が 1536×864 相当になるので、そこでもボタンまで収める。
-        max_w = max(360, min(760, screen_w - 160))
-        max_h = max(300, min(680, screen_h - 500))
-        base_scale = min(max_w / float(vx1 - vx0), max_h / float(vy1 - vy0), 2.0)
+        max_w = max(hidpi.px(360), min(hidpi.px(760), screen_w - hidpi.px(160)))
+        max_h = max(hidpi.px(300), min(hidpi.px(680), screen_h - hidpi.px(500)))
+        base_scale = min(max_w / float(vx1 - vx0), max_h / float(vy1 - vy0), 2.0 * hidpi.SCALE)
         cw = max(1, int(round((vx1 - vx0) * base_scale)))
         ch = max(1, int(round((vy1 - vy0) * base_scale)))
         # 文字の長さでダイアログの幅が変わらないよう、説明文はこの幅で折り返す
-        content_w = max(cw, 720)
+        content_w = max(cw, hidpi.px(720))
         min_side = max(16, int(round(min(img_w, img_h) * 0.05)))
         # 画面1pxが元画像の約1/4pxになるところまで拡大できる
-        zoom_max = max(1.0, min(16.0, 4.0 / base_scale))
+        zoom_max = max(1.0, min(16.0, 4.0 * hidpi.SCALE / base_scale))
 
         # ---------------- 表示（ズーム・表示位置）----------------
         view = {"zoom": 1.0, "ox": float(vx0), "oy": float(vy0)}  # ox, oy = 画面左上の回転後座標
@@ -6654,7 +6704,7 @@ class App(tk.Tk):
 
         def step_px():
             """矢印キー1回 = 画面上の約1px（拡大するほど細かく動く）。"""
-            return max(1, int(round(1.0 / cur_scale())))
+            return max(1, int(round(hidpi.SCALE / cur_scale())))
 
         def clamp_view():
             s = cur_scale()
@@ -6715,7 +6765,7 @@ class App(tk.Tk):
             return rotate_point(dx, dy, st["angle"], (0.0, 0.0), inverse=True)
 
         cache = {"edited": None, "reduced": {}, "comp": None, "photo": None}
-        checker = make_checkerboard((cw, ch), self.mode)
+        checker = make_checkerboard((cw, ch), self.mode, hidpi.px(10))
 
         def float_offset(f):
             return int(round(f["fx"])), int(round(f["fy"]))
@@ -6779,16 +6829,6 @@ class App(tk.Tk):
                 size_choice.set("custom")
             on_size_change()
 
-        def set_size(value):
-            """自動検証用: 180 / 250 はその選択、ほかの値は「任意」に入れる。None は未選択に戻す。"""
-            if value is None:
-                size_choice.set("none")
-            elif str(value) in ("180", "250"):
-                size_choice.set(str(value))
-            else:
-                size_custom.set(str(value))
-                size_choice.set("custom")
-            on_size_change()
         # sv_ttk の Toolbutton には「選択中」の見た目が無いので、sv_ttk では通常のラジオボタン
         choice_style = "TRadiobutton" if HAS_SVTTK else "Toolbutton"
 
@@ -6932,7 +6972,7 @@ class App(tk.Tk):
                 cache["reduced"][k] = src
             coeffs = (a / s / k, b / s / k, c / k, d / s / k, e / s / k, f / k)
             # 大きく拡大したときは画素の境目が分かるよう補間しない
-            method = resampling.NEAREST if 1.0 / src_per_px >= 2.0 else resampling.BILINEAR
+            method = resampling.NEAREST if 1.0 / src_per_px >= 2.0 * hidpi.SCALE else resampling.BILINEAR
             shown = src.transform((cw, ch), _I.AFFINE, coeffs, resample=method).convert("RGBA")
             comp = checker.copy()
             comp.alpha_composite(shown)
@@ -7025,7 +7065,7 @@ class App(tk.Tk):
             cache["photo"] = photo
             canvas.coords(frame_shadow, fx0, fy0, fx1, fy1)
             canvas.coords(frame_line, fx0, fy0, fx1, fy1)
-            r = 6
+            r = hidpi.px(6)
             for corner, hx in (("bl", fx0), ("br", fx1)):
                 canvas.coords(handles[corner], hx - r, fy1 - r, hx + r, fy1 + r)
             drag = st["drag"]
@@ -7407,7 +7447,7 @@ class App(tk.Tk):
             left, top, side = st["frame"]
             for corner, hx in (("bl", left), ("br", left + side)):
                 cx, cy = to_canvas(hx, top + side)
-                if abs(px - cx) <= 10 and abs(py - cy) <= 10:
+                if max(abs(px - cx), abs(py - cy)) <= hidpi.px(10):
                     return corner
             return None
 
@@ -7416,7 +7456,7 @@ class App(tk.Tk):
 
             左右を中央で分けて選ぶと、手作業では1px重なったり隙間ができたりして、
             重なった列だけ二重に動いて線が出る。辺をそろえてそれを防ぐ（0°のときだけ）。"""
-            tol = max(1, int(round(4.0 / cur_scale())))
+            tol = max(1, int(round(4.0 * hidpi.SCALE / cur_scale())))
             xs, ys = set(), set()
             for move in st["moves"]:
                 if isinstance(move, dict):
@@ -7707,25 +7747,6 @@ class App(tk.Tk):
         for seq in ("<Motion>", "<ButtonPress>", "<ButtonRelease>", "<KeyPress>", "<KeyRelease>", "<MouseWheel>"):
             win.bind(seq, touch, add="+")
         idle["id"] = win.after(1000, check_idle)
-        # 自動検証用に状態と操作を参照できるようにする（画面の動作には影響しない）
-        win._fm_preview = {"state": st, "view": view, "nudge": nudge, "commit": commit_float,
-                           "cancel": cancel_collar, "undo": undo, "answer": answer,
-                           "arm_select": arm_select, "zoom_at": zoom_at, "pan_by": pan_by,
-                           "fit_view": fit_view, "set_angle": set_angle, "angle_scale": angle_scale,
-                           "size_choice": size_choice, "size_custom": size_custom, "size_entry": size_entry,
-                           "chosen_size": chosen_size, "set_size": set_size,
-                           "save_btn": save_btn, "idle": idle, "pending": pending,
-                           "to_canvas": to_canvas, "to_image": to_image,
-                           "canvas": canvas, "cache": cache, "rotate_center": rotate_center,
-                           "base_scale": base_scale, "cur_scale": cur_scale, "step_px": step_px,
-                           "select_btn": select_btn, "banner": banner,
-                           "lasso_btn": lasso_btn, "arm_lasso": arm_lasso, "lasso_start": lasso_start,
-                           "lasso_add": lasso_add, "lasso_finish": lasso_finish, "on_enter": on_enter,
-                           "float_outline_src": float_outline_src, "in_float": in_float, "float_mask": float_mask,
-                           "commit_btn": commit_btn, "undo_btn": undo_btn, "all_moves": all_moves,
-                           "collar_enabled": collar_enabled, "collar_note": collar_note,
-                           "stretch_full": stretch_full, "stretch_view_active": stretch_view_active,
-                           "status_label": status_label, "reset_frame": reset_frame}
         rebuild_edited()
         rebuild_comp()
         redraw()
@@ -7733,7 +7754,7 @@ class App(tk.Tk):
         win.update_idletasks()
         req_w, req_h = win.winfo_reqwidth(), win.winfo_reqheight()
         pos_x = max(0, (screen_w - req_w) // 2)
-        pos_y = max(0, min((screen_h - req_h) // 2, screen_h - req_h - 60))
+        pos_y = max(0, min((screen_h - req_h) // 2, screen_h - req_h - hidpi.px(60)))
         win.geometry(f"+{pos_x}+{pos_y}")
         canvas.focus_set()
         win.wait_window()
@@ -7904,8 +7925,8 @@ class App(tk.Tk):
                 "rembg_model":   self.model_var.get(),
                 "alpha_matting": self.matting_var.get(),
                 "esrgan_model":  "RealESRGAN_x4plus",
-                "removebg_key":  (self.removebg_var.get().strip()
-                                  if self.use_removebg_var.get() and self.bg_var.get() else ""),
+                "leonardo_key":  (self.leonardo_var.get().strip()
+                                  if self.use_leonardo_var.get() and self.bg_var.get() else None),
                 "debug":         self.debug_var.get(),
             }
         except (tk.TclError, ValueError):
@@ -7988,17 +8009,17 @@ class App(tk.Tk):
         opts["_preview"] = preview_cb
 
         low_power = self.lowpower_var.get()
-        use_removebg = bool(self.use_removebg_var.get())
+        use_leonardo = bool(self.use_leonardo_var.get())
         # 画像は必ず1枚ずつプレビューで確認するので、処理も常に1枚ずつ（旧版の並列処理数の設定は使わない）
         opts["workers"] = 1
         rembg_device = self.rembg_device_var.get()
         # FP16は画面に表示されている（GPU ＋ 対応モデル）ときだけ有効。非表示のときのチェック状態は使わない
-        dml_fp16 = bool(self.dml_fp16_var.get() and rembg_device == REMBG_DEVICE_DML
+        dml_fp16 = bool((self.dml_fp16_var.get() or opts.get("rembg_model") == hair.MODEL) and rembg_device == REMBG_DEVICE_DML
                         and opts.get("rembg_model") in DML_FP16_MODELS)
         opts["_device_selected"] = rembg_device
         opts["_fp16_selected"] = dml_fp16
-        # 次の画像の先読み: ローカルCPU処理のときだけ。GPUを選んだとき・remove.bg を有効にしたときは従来の流れ
-        if rembg_device != REMBG_DEVICE_DML and not (use_removebg and opts.get("bg_removal")):
+        # 次の画像の先読み: ローカルCPU処理のときだけ。GPUを選んだとき・Leonardo.Ai を有効にしたときは従来の流れ
+        if rembg_device != REMBG_DEVICE_DML and not (use_leonardo and opts.get("bg_removal")):
             opts["_prefetch"] = _Prefetcher(opts)
         self._cancel_event = CancelGate()
         opts["_cancel"] = self._cancel_event
@@ -8050,12 +8071,12 @@ class App(tk.Tk):
                               f"[!] Processing could not start: {not_started_reason(not_started)}{where}",
                               f"[!] İşlem başlatılamadı: {not_started_reason(not_started)}{where}"))
                 elif opts.get("bg_removal"):
-                    if use_removebg and not opts.get("removebg_key"):
-                        _log_fn(t("[i] remove.bg: APIキーが未入力のため使いません（ローカル背景透過で処理します）",
-                                  "[i] remove.bg: not used because no API key is entered (local background removal is used)",
-                                  "[i] remove.bg: API anahtarı girilmediği için kullanılmıyor (yerel arka plan kaldırma kullanılıyor)"))
+                    if use_leonardo and not opts.get("leonardo_key"):
+                        _log_fn(t("[i] Leonardo.Ai: APIキーが未入力のため使いません（ローカル背景透過で処理します）",
+                                  "[i] Leonardo.Ai: not used because no API key is entered (local background removal is used)",
+                                  "[i] Leonardo.Ai: API anahtarı girilmediği için kullanılmıyor (yerel arka plan kaldırma kullanılıyor)"))
                     begin_rembg_batch(rembg_device, opts["rembg_model"], _log_fn, fp16=dml_fp16,
-                                      removebg=bool(opts.get("removebg_key")))
+                                      prefer_leonardo=use_leonardo and bool(opts.get("leonardo_key")))
                 else:
                     begin_rembg_batch(REMBG_DEVICE_CPU, opts["rembg_model"])
                 # 実際に同時に処理する数（常に1枚ずつ）。診断結果にはこちらを出す
@@ -8104,14 +8125,22 @@ class App(tk.Tk):
 if __name__ == "__main__":
     # ── 多重起動防止 ──────────────────────────────────────────
     import ctypes as _ctypes
-    _mutex = _ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\FMFaceProcessor_v1")
+    _mutex = _ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\FMFaceProcessor_HairTrial")
     if _ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        hidpi.enable()
         _root = tk.Tk()
         _root.withdraw()
         from tkinter import messagebox as _mb
+        try:
+            _pref = json.loads(App.SETTINGS_PATH.read_text(encoding="utf-8")).get("lang")
+        except Exception:  # noqa: BLE001
+            _pref = None
+        set_lang(resolve_language(_pref))
         _mb.showwarning(
             "FM Face Processor",
-            "すでに起動しています。\n既存のウィンドウを確認してください。"
+            t("すでに起動しています。\n既存のウィンドウを確認してください。",
+              "The app is already running.\nPlease check the existing window.",
+              "Uygulama zaten çalışıyor.\nLütfen açık olan pencereyi kontrol edin.")
         )
         _root.destroy()
         raise SystemExit(0)

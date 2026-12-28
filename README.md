@@ -11,6 +11,7 @@
 [![Python](https://img.shields.io/badge/Source-Python%203.12-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/kumajia/FM-Face-Processor?label=Release)](https://github.com/kumajia/FM-Face-Processor/releases/latest)
+[![Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/kumajia)
 
 </div>
 
@@ -20,6 +21,8 @@
 
 Football Manager用の選手・スタッフ顔グラフィックを半自動で作るWindowsアプリです。顔写真とFM内IDのスクリーンショットを入力すると、高画質化・背景透過・顔トリミング・`config.xml`生成までまとめて行います。
 
+> **支援のお願い：** 本ツールは今後も無料で提供します。役に立ったと感じたら、[Ko-fi](https://ko-fi.com/kumajia)から開発継続のための任意の支援をいただけると嬉しいです（支援は完全に任意です）。
+
 ### クイックスタート
 
 1. [最新のReleasesページ](https://github.com/kumajia/FM-Face-Processor/releases/latest)から、名前が `_Windows.zip` で終わるファイルをダウンロードする
@@ -28,14 +31,14 @@ Football Manager用の選手・スタッフ顔グラフィックを半自動で�
 
 **EXE版はPython不要です。** `FM Face Processor.exe`だけを移動せず、フォルダ一式のまま使用してください。
 
-> 初めてローカル背景除去モデルを使用するときは、モデル取得のためインターネット接続と空き容量が必要です。remove.bgを有効にした場合のみ、処理対象の顔画像がremove.bgへ送信されます。
+> 初めてローカル背景除去モデルを使用するときは、モデル取得のためインターネット接続と空き容量が必要です。Leonardo.Aiを有効にした場合のみ、処理対象の顔画像がLeonardo.Aiへ送信されます。
 
 ### 対応環境
 
 - Windows版Football Managerで、カスタムグラフィックと`config.xml`を利用できる環境
 - EXE版: Python不要。専用GPUは必須ではありませんが、処理速度はPC性能と選択機能により変わります
 - ソース版: 64bit版Python 3.12
-- 初回モデル取得、remove.bg利用、ソース版のライブラリ準備にはインターネット接続が必要
+- 初回モデル取得、Leonardo.Ai利用、ソース版のライブラリ準備にはインターネット接続が必要
 
 特定のFootball Manager年式には固定していません。環境固有の問題がある場合は、FMのバージョンを添えて[Issues](https://github.com/kumajia/FM-Face-Processor/issues/new)でお知らせください。
 
@@ -65,7 +68,7 @@ flowchart LR
 | 👶 newgen対応 | IDに`r-`プレフィックスを付けるオプション |
 | 🌐 UI | 日本語 / 英語 / トルコ語（既定はWindowsの表示言語に合わせる）、ダーク / ライトテーマ、スクロール対応、設定保存 |
 | 👁️ 保存前プレビュー | トリミング前の画像を拡大しながら、襟の移動・手動回転・1:1の保存枠を1つの画面で調整 |
-| ☁️ remove.bg API | 任意。失敗または不完全な結果ではローカルAIへ自動切替 |
+| ☁️ Leonardo.Ai API | 任意。失敗または不完全な結果ではローカルAIへ自動切替 |
 | 🛡️ データ保護 | 一時ファイル保存、`config.xml`自動バックアップ、ごみ箱への移動 |
 
 ### 使い方
@@ -117,25 +120,24 @@ C:\Users\<ユーザー名>\OneDrive\Documents\Sports Interactive\Football Manage
 - **回転（微調整）**: −15°〜＋15°（自動水平補正の結果に対する微調整。スライダーを選んでいる間は矢印キーで0.1°ずつ、「0°に戻す」で解除）。保存画像は「襟の移動 → 回転 → 1:1の枠で切り抜き」の順に作ります。回転や拡大をしていても、画面で囲った範囲がそのまま選ばれ、矢印キーの向きどおりに動きます
 - **出力サイズ**: 実行の最初のプレビューで 180×180 / 250×250 / 任意（1〜4096 px）から選びます。選ぶまで「保存」は押せません。選んだサイズは同じ実行の次のプレビューに引き継がれ、途中で変えてもすでに保存したPNGは変わりません。サイズを変えても構図は同じです。メイン画面に出力サイズの欄はありません
 - **保存・スキップ・キャンセル**: 画像は1枚ずつプレビューを開きます。各画像は、そのプレビューで「保存」を押したときだけ保存されます（「全部保存」はありません）。「スキップ」はその画像を保存せずに次へ、「キャンセル」は保存せずに処理を止めます。操作しないまま10分たつと保存せずに閉じ、処理を止めます
-- **次の画像の先読み**: 背景透過の処理先がCPUで、remove.bg を使わないときは、プレビューを開いている間に次の1枚の準備（読み込み・顔検出・背景除去）を進めます。保存・スキップのあと、次のプレビューが早く開きます。保存されるのは、これまでどおり各プレビューで「保存」を押した画像だけです。準備の途中でキャンセルした場合は、その準備が終わるのを待ってから止まります（準備した画像は保存しません）。GPUを選んだとき・remove.bg を使うときは先読みしません
+- **次の画像の先読み**: 背景透過の処理先がCPUで、Leonardo.Ai を使わないときは、プレビューを開いている間に次の1枚の準備（読み込み・顔検出・背景除去）を進めます。保存・スキップのあと、次のプレビューが早く開きます。保存されるのは、これまでどおり各プレビューで「保存」を押した画像だけです。準備の途中でキャンセルした場合は、その準備が終わるのを待ってから止まります（準備した画像は保存しません）。GPUを選んだとき・Leonardo.Ai を使うときは先読みしません
 - 枠の内側だけが透過PNGで保存されます。枠線・選択線・枠外の暗い表示はプレビュー専用でPNGに入りません
 - 何も編集せずに保存すると、従来の自動出力と同じ画像になります
 - 長い首では襟の開始位置を検出し、顔高さの約18%ぶん襟が見えるまで保存枠を自動拡張します
 
-### 表示言語とフォント
+### Leonardo.Aiとプライバシー
 
-- 右上の言語メニューの「Windowsに合わせる」が既定です。Windowsの表示言語が日本語なら日本語、トルコ語ならトルコ語、それ以外（英語・未対応の言語・取得できない場合）は英語で表示し、起動のたびに判定します
-- メニューで日本語・English・Türkçeを選ぶと、その言語が優先されます（以前のバージョンで選んだ言語もそのまま使います）
-- 日本語表示では、設定項目・ボタン・プレビューの案内・ログに Noto Sans JP（Regular）を使います。インストールされていない場合はメイリオ（標準）を使います。英語・トルコ語の表示は従来のフォントのままです
+**初期値はオフです。** 詳細設定で「Leonardo.Ai APIを使う」をオンにして専用キーを入力すると、プレビュー前に顔画像を有料APIに送信します。旧サービスの設定やキーは使いません。キーはこのPCの設定ファイルに平文で保存されます。スキップやキャンセルでも送信済みの処理は課金される場合があります。
 
-### remove.bgとプライバシー
+自動水平補正が有効な場合は補正後の画像を、縮小せずPNGで送信します。25 MBまたは1,000万画素を超える場合は送信せずローカル処理に切り替えます。結果は30分間有効な一時URLから取得し、寸法の不一致、エラー、タイムアウト時は有料リクエストを再送しません。処理先別の枚数は保存前に採用した透過結果の数で、請求枚数とは異なります。
 
-remove.bgを有効にすると、処理対象の顔画像がremove.bgへ送信されます。利用規約とプライバシー要件を確認し、送信してよい画像だけに使用してください。
+
+Leonardo.Aiを有効にすると、処理対象の顔画像がLeonardo.Aiへ送信されます。利用規約とプライバシー要件を確認し、送信してよい画像だけに使用してください。
 
 - APIキーは本人のPC内にある設定ファイルだけへ保存し、画面上では伏せ字で表示します
 - 設定ファイルとAPIキーはGitHub、配布ZIP、EXEには含めません
 - 旧バージョンが保存したキーは削除せず再利用します
-- remove.bgが利用できない、または切り抜きが不完全な場合はローカルAIで再処理します
+- Leonardo.Aiが利用できない、または切り抜きが不完全な場合はローカルAIで再処理します
 
 ### データ保護
 
@@ -154,9 +156,29 @@ py -3.12 -m pip install -r requirements.txt
 py -3.12 "FM Face Processor.py"
 ```
 
-`FM Face Processor.py`、`requirements.txt`、`assets`フォルダは同じ構成のまま置いてください。初回のライブラリ準備と、ローカル背景除去モデルを初めて使用するときはインターネット接続が必要です。
+`FM Face Processor.py`、`hair.py`、`hidpi.py`、`leonardo.py`、`requirements.txt`、`assets`フォルダは同じ構成のまま置いてください。初回のライブラリ準備と、ローカル背景除去モデルを初めて使用するときはインターネット接続が必要です。
 
 ### 主な更新内容
+
+#### v2.4.1-rc1 Hair Trial（試験版）
+
+- 髪のすき間に背景が残りにくい背景モデル `birefnet-portrait-hair` を追加しました。高性能GPU向けです（専用VRAM約7.2GB。確認済みはRTX 4080 SUPERのみ）。CPUでも使えますが、遅く、空きRAM約8GBと初回約970MBのダウンロードが必要です。
+- 背景モデルの選択肢を、`isnet-general-use`（初期設定）と `birefnet-portrait-hair` の2つにしました。
+- 頭のてっぺんが切れるときは、保存枠を自動で上に広げます。
+- 画面の拡大率を100%より大きくしているPCで、文字がギザギザになる問題を修正しました。
+- 日本語などの文字を含むフォルダーに置くと、顔検出が動かない問題を修正しました。
+- 背景モデルの初回ダウンロード中に、案内を表示するようにしました。
+- remove.bg APIの代わりに、Leonardo.Ai API（任意・有料・初期オフ）を使うようにしました。実際のAPIではまだ試していません。
+
+試験版のため、不具合が残っている可能性があります。通常版は[v2.4.0](https://github.com/kumajia/FM-Face-Processor/releases/tag/v2.4.0)を利用できます。
+
+#### v2.4.0
+
+- 顔の切り抜きを調整しやすくしました。自動で出た枠を見ながら、拡大表示、切り抜き範囲、回転、襟の移動を同じ画面で調整できます。
+- 各画像の保存前にプレビューが開き、そこで出力サイズを選んで保存できます。
+- CPUでローカル処理する場合は、確認中に次の画像を準備し、次のプレビューまでの待ち時間を短縮します。
+
+自動一括処理やプレビューのオン・オフを使いたい場合は、[v2.3.1](https://github.com/kumajia/FM-Face-Processor/releases/tag/v2.3.1)を利用できます。[v2.4.0のプレビューの使い方](https://github.com/kumajia/FM-Face-Processor/blob/v2.4.0/README.md#保存前プレビュー)
 
 #### v2.3.1
 
@@ -190,8 +212,8 @@ py -3.12 "FM Face Processor.py"
 |------|------|
 | IDが読めない | 「IDを自動で読み取る」をOFFにし、顔画像のファイル名をIDにする（例: `50053056.jpg`） |
 | 顔写真とIDの組み合わせが違う | 撮影時刻を確認するか、1人分ずつサブフォルダに分ける |
-| 背景が抜けない | ローカルAIまたはremove.bgを有効にし、処理ログを確認する |
-| remove.bgが使えない | APIキーと通信環境を確認する。失敗時はローカルAIへ自動で切り替わる |
+| 背景が抜けない | ローカルAIまたはLeonardo.Aiを有効にし、処理ログを確認する |
+| Leonardo.Aiが使えない | APIキーと通信環境を確認する。失敗時はローカルAIへ自動で切り替わる |
 | 顔が大きすぎる / 切れる | 「顔の大きさ」の数値を大きくするか、プレビューで枠を動かす・広げる |
 | 首が長すぎる / 襟が枠の外にある | プレビューの「襟を選択」（または Shift＋ドラッグ）で左右の襟を上へ動かす |
 | 顔が傾いている | 「両目を水平に自動補正」をONにし、必要ならプレビューで回転を微調整する |
@@ -199,14 +221,6 @@ py -3.12 "FM Face Processor.py"
 | EXEが起動しない | ZIPを完全に展開し、EXE単体ではなくフォルダ一式で起動する |
 
 解決しない場合は[新しいIssueを作成](https://github.com/kumajia/FM-Face-Processor/issues/new)し、アプリのバージョン、FMのバージョン、症状、再現手順、処理ログを記載してください。公開前に、ログや画像から本名・メールアドレス・APIキーなどを削除してください。
-
-### 支援
-
-FM Face Processorは今後も無料で提供します。開発の継続を支援したい方は、Ko-fiから任意でサポートできます。
-
-[FM Face Processorを支援する](https://ko-fi.com/kumajia)
-
-支援は完全に任意です。FM Face Processorをご利用いただき、ありがとうございます。
 
 ### ライセンス
 
@@ -230,6 +244,8 @@ FM Face Processorは今後も無料で提供します。開発の継続を支援
 
 FM Face Processor is a semi-automatic Windows app for creating Football Manager player and staff face graphics. Give it a face photo and an in-game ID screenshot, and it can upscale the image, remove its background, crop the face, and generate `config.xml`.
 
+> **Support:** FM Face Processor is free and will remain free. If it saved you time, you can support its continued development on [Ko-fi](https://ko-fi.com/kumajia) — completely optional, and thank you for using it.
+
 ### Quick start
 
 1. Open the [latest Releases page](https://github.com/kumajia/FM-Face-Processor/releases/latest) and download the file whose name ends in `_Windows.zip`
@@ -238,14 +254,14 @@ FM Face Processor is a semi-automatic Windows app for creating Football Manager 
 
 **Python is not required for the EXE version.** Keep the entire `FM Face Processor` folder together; do not move only the EXE.
 
-> An internet connection and free disk space are required the first time the local background-removal model is downloaded. A face image is uploaded to remove.bg only when you enable the remove.bg option.
+> An internet connection and free disk space are required the first time the local background-removal model is downloaded. A face image is uploaded to Leonardo.Ai only when you enable the Leonardo.Ai option.
 
 ### Requirements
 
 - A Windows version of Football Manager that supports custom graphics and `config.xml`
 - EXE version: Python is not required. A dedicated GPU is not required, but processing speed depends on your PC and the selected features
 - Source version: 64-bit Python 3.12
-- Internet access for the first model download, remove.bg, and source dependency installation
+- Internet access for the first model download, Leonardo.Ai, and source dependency installation
 
 The app is not tied to one specific Football Manager yearly release. If you encounter a version-specific problem, include your FM version in a new [Issue](https://github.com/kumajia/FM-Face-Processor/issues/new).
 
@@ -267,7 +283,7 @@ flowchart LR
 |---------|-------------|
 | 🔍 Face detection | High-accuracy YuNet with Haar cascade fallback |
 | 🖼️ Upscaling | Optional 4× enlargement with Real-ESRGAN |
-| ✂️ Background removal | Transparent PNG output using rembg or the optional remove.bg API |
+| ✂️ Background removal | Transparent PNG output using rembg or the optional Leonardo.Ai API |
 | 📐 Eye levelling | Uses YuNet eye landmarks to correct tilt automatically |
 | 🎯 Face crop | Square crop based on crown, eyes, mouth, chin, and detected collar position |
 | 🔢 Automatic ID reading | RapidOCR reads the ID screenshot and saves the portrait as `<ID>.png` |
@@ -275,7 +291,7 @@ flowchart LR
 | 👶 Newgen support | Optional `r-` prefix for newgen IDs |
 | 🌐 UI | English / Japanese / Turkish (follows the Windows display language by default), dark / light themes, scrolling, and persistent settings |
 | 👁️ Preview before saving | Zoom into the uncropped image and adjust collar moves, rotation, and the 1:1 saved frame on one screen |
-| ☁️ remove.bg API | Optional; falls back to local AI when unavailable or incomplete |
+| ☁️ Leonardo.Ai API | Optional; falls back to local AI when unavailable or incomplete |
 | 🛡️ Data protection | Temporary-file saving, automatic `config.xml` backups, and Recycle Bin cleanup |
 
 ### How to use
@@ -327,25 +343,24 @@ The preview shows the background-removed image before cropping, with the automat
 - **Rotation (fine-tune)**: -15° to +15° on top of auto-leveling (0.1° per arrow key while the slider has focus; **Reset to 0°** clears it). The saved image is built as collar moves -> rotation -> 1:1 crop. Even when rotated or zoomed, the area you enclose on screen is the one selected, and it moves in the arrow key's direction
 - **Output size**: in the first preview of a run, choose 180×180, 250×250 or Custom (1-4096 px); Save stays disabled until a size is chosen. The size carries over to the next previews of the run, and changing it later never alters PNGs already saved. Switching keeps the same composition. The main window has no output-size field
 - **Save, Skip, Cancel**: every image opens its own preview and is saved only when you press Save in that preview (there is no Save all). Skip moves on without saving the image; Cancel stops without saving. A preview left idle for 10 minutes closes without saving and stops the run
-- **Next image prepared in advance**: when background removal runs on CPU and remove.bg is not used, the next image is prepared (loading, face detection, background removal) while a preview is open, so the next preview opens sooner after Save or Skip. As before, only images you Save in their own preview are written. If you cancel while an image is being prepared, the run stops once that preparation has finished (the prepared image is not saved). Nothing is prepared in advance with GPU selected or with remove.bg
+- **Next image prepared in advance**: when background removal runs on CPU and Leonardo.Ai is not used, the next image is prepared (loading, face detection, background removal) while a preview is open, so the next preview opens sooner after Save or Skip. As before, only images you Save in their own preview are written. If you cancel while an image is being prepared, the run stops once that preparation has finished (the prepared image is not saved). Nothing is prepared in advance with GPU selected or with Leonardo.Ai
 - Only the inside of the frame is saved as a transparent PNG. The frame line, selection outline, and dimming are preview-only
 - Saving without any edit produces the same image as the automatic output
 - For long-neck sources, the crop expands past the detected collar line to retain roughly 18% of the face height below it
 
-### Display language and fonts
+### Leonardo.Ai and privacy
 
-- **Match Windows** is the default in the language menu: Japanese Windows shows Japanese, Turkish Windows shows Turkish, and anything else (English, unsupported languages, or if the language cannot be read) shows English. It is checked at every launch
-- Choosing 日本語, English, or Türkçe in the menu takes priority (a language chosen in an older version is kept)
-- In Japanese, settings, buttons, preview hints, and the log use Noto Sans JP (Regular), or Meiryo (regular weight) if Noto Sans JP is not installed. English and Turkish keep the existing fonts
+**Off by default.** Enable the paid API in advanced settings and enter a separate Leonardo.Ai API key. Previous provider settings and keys are ignored. The key is stored in plain text on this PC. Photos are uploaded before preview. Skipping or cancelling may still incur charges.
 
-### remove.bg and privacy
+PNG input over 25 MB or 10 MP stays local. The app requests full resolution after any auto-level correction, downloads the result via a 30-minute temporary URL and falls back locally on errors or changed dimensions. Paid requests are never retried automatically. Counts show accepted cutouts before saving, not billed requests.
 
-When remove.bg is enabled, the face image being processed is uploaded to remove.bg. Review its terms and privacy requirements and use it only for images you are allowed to upload.
+
+When Leonardo.Ai is enabled, the face image being processed is uploaded to Leonardo.Ai. Review its terms and privacy requirements and use it only for images you are allowed to upload.
 
 - The API key is stored only in the settings file on your PC and is masked in the app
 - Settings and API keys are never included in GitHub, the release ZIP, or the EXE
 - Keys saved by older versions are retained and reused
-- If remove.bg is unavailable or returns an incomplete cutout, the app retries with the local AI
+- If Leonardo.Ai is unavailable or returns an incomplete cutout, the app retries with the local AI
 
 ### Data protection
 
@@ -364,9 +379,29 @@ py -3.12 -m pip install -r requirements.txt
 py -3.12 "FM Face Processor.py"
 ```
 
-Keep `FM Face Processor.py`, `requirements.txt`, and the `assets` folder in the same directory structure. Internet access is required while installing dependencies and the first time the local background-removal model is used.
+Keep `FM Face Processor.py`, `hair.py`, `hidpi.py`, `leonardo.py`, `requirements.txt`, and the `assets` folder in the same directory structure. Internet access is required while installing dependencies and the first time the local background-removal model is used.
 
 ### What's new
+
+#### v2.4.1-rc1 Hair Trial (test version)
+
+- Adds the `birefnet-portrait-hair` background model, which leaves less background between strands of hair. It is intended for high-end GPUs (about 7.2 GB of VRAM; tested only on an RTX 4080 SUPER). It also runs on CPU, but slowly, and needs about 8 GB of free RAM and a 970 MB download the first time.
+- The background models are now `isnet-general-use` (default) and `birefnet-portrait-hair`.
+- Extends the saved frame upwards automatically when the top of the head would be cut off.
+- Fixes jagged text on PCs with display scaling above 100%.
+- Fixes face detection not working when the app is in a folder with non-English characters in its path.
+- Shows a message while a background model is being downloaded for the first time.
+- Replaces the remove.bg API with the Leonardo.Ai API (optional, paid, off by default). It has not been tested with the real API yet.
+
+This is a test version and may still have problems. [v2.4.0](https://github.com/kumajia/FM-Face-Processor/releases/tag/v2.4.0) remains available as the regular version.
+
+#### v2.4.0
+
+- Easier face cropping. Start with the automatic crop, then zoom in or adjust the crop frame, rotation, and collar in the same preview.
+- Every image opens a preview before saving. Choose the output size and save each portrait there.
+- With local CPU processing, the next image is prepared while you review the current one, reducing the wait between previews.
+
+[v2.3.1](https://github.com/kumajia/FM-Face-Processor/releases/tag/v2.3.1) is still available for automatic batch processing and optional previews. [v2.4.0 preview guide](https://github.com/kumajia/FM-Face-Processor/blob/v2.4.0/README.md#preview-before-saving)
 
 #### v2.3.1
 
@@ -400,8 +435,8 @@ Keep `FM Face Processor.py`, `requirements.txt`, and the `assets` folder in the 
 |-------|-----|
 | ID not detected | Turn off **Auto-read ID** and use the ID as the face-image filename, for example `50053056.jpg` |
 | Face and ID are paired incorrectly | Check capture times or place each person's files in a separate subfolder |
-| Background is not removed | Enable local AI or remove.bg and check the processing log |
-| remove.bg is unavailable | Check the API key and connection; the app automatically falls back to local AI |
+| Background is not removed | Enable local AI or Leonardo.Ai and check the processing log |
+| Leonardo.Ai is unavailable | Check the API key and connection; the app automatically falls back to local AI |
 | Face is too large or cropped | Increase **Face size** or move/enlarge the frame in the preview |
 | Neck is too long / collar is outside the frame | In the preview, raise each side of the collar with **Select collar** (or Shift+drag) |
 | Face is tilted | Enable **Auto-level eyes**, then fine-tune the rotation in the preview if needed |
@@ -409,14 +444,6 @@ Keep `FM Face Processor.py`, `requirements.txt`, and the `assets` folder in the 
 | EXE does not start | Fully extract the ZIP and launch it with the complete folder intact |
 
 If the problem remains, [open a new Issue](https://github.com/kumajia/FM-Face-Processor/issues/new) and include the app version, FM version, symptoms, reproduction steps, and processing log. Remove names, email addresses, API keys, and other personal information from logs and images before posting them publicly.
-
-### Support
-
-FM Face Processor is and will remain free to use. If it has saved you time and you would like to support continued development, you can do so on Ko-fi.
-
-[Support FM Face Processor](https://ko-fi.com/kumajia)
-
-Support is completely optional. Thank you for using FM Face Processor.
 
 ### License
 
@@ -463,6 +490,11 @@ py -3.12 -m pip install -r requirements.txt
 py -3.12 "FM Face Processor.py"
 ```
 
-Yapay zekâ ile büyütme için isteğe bağlı Real-ESRGAN ONNX modeli ayrıca gerekir. İlk yerel arka plan kaldırma işleminde model indirmek için internet bağlantısı gerekir. **remove.bg API** seçeneği etkinleştirilirse işlenen yüz görüntüleri remove.bg hizmetine gönderilir. API anahtarı yalnızca bu bilgisayarda saklanır.
+`FM Face Processor.py`, `hair.py`, `hidpi.py` ve `leonardo.py` aynı klasörde kalmalıdır. Yapay zekâ ile büyütme için isteğe bağlı Real-ESRGAN ONNX modeli ayrıca gerekir. İlk yerel arka plan kaldırma işleminde model indirmek için internet bağlantısı gerekir. **Leonardo.Ai API** seçeneği etkinleştirilirse işlenen yüz görüntüleri Leonardo.Ai hizmetine gönderilir. API anahtarı yalnızca bu bilgisayarda saklanır.
+
+**Varsayılan olarak kapalıdır.** Gelişmiş ayarlarda ücretli API’yi açıp ayrı bir Leonardo.Ai anahtarı girin. Önceki hizmetin ayarları ve anahtarı kullanılmaz. Anahtar bu bilgisayarda düz metin olarak saklanır. Fotoğraflar önizlemeden önce gönderilir. Atlama veya iptal durumunda da ücret alınabilir.
+
+25 MB veya 10 MP üzerindeki PNG’ler gönderilmeden yerelde işlenir. Otomatik düzeltme sonrası görüntü küçültülmeden gönderilir. Sonuç 30 dakikalık geçici bağlantıdan tam çözünürlükte alınır. Hata veya boyut değişikliğinde yerel işlem kullanılır. Ücretli istek otomatik yinelenmez. Sayılar faturayı değil, kaydetmeden önce kullanılan kesimleri gösterir.
+
 
 PNG oluşmazsa işlem günlüğünü kontrol edin. Yüz fotoğrafı ile ID ekran görüntüsünün kayıt zamanları birbirinden uzaksa, ikisini kişiye özel aynı alt klasöre koyun veya dosya adı yöntemini kullanın.
