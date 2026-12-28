@@ -148,6 +148,18 @@ py -3.12 "FM Face Processor.py"
 
 ### 主な更新内容
 
+#### v2.4.1-rc1 Hair Trial（試験版）
+
+- 髪のすき間に背景が残りにくい背景モデル `birefnet-portrait-hair` を追加しました。高性能GPU向けです（専用VRAM約7.2GB。確認済みはRTX 4080 SUPERのみ）。CPUでも使えますが、遅く、空きRAM約8GBと初回約970MBのダウンロードが必要です。
+- 背景モデルの選択肢を、`isnet-general-use`（初期設定）と `birefnet-portrait-hair` の2つにしました。
+- 頭のてっぺんが切れるときは、保存枠を自動で上に広げます。
+- 画面の拡大率を100%より大きくしているPCで、文字がギザギザになる問題を修正しました。
+- 日本語などの文字を含むフォルダーに置くと、顔検出が動かない問題を修正しました。
+- 背景モデルの初回ダウンロード中に、案内を表示するようにしました。
+- remove.bg APIの代わりに、Leonardo.Ai API（任意・有料・初期オフ）を使うようにしました。実際のAPIではまだ試していません。
+
+[試験版のダウンロード](https://github.com/kumajia/FM-Face-Processor/releases/tag/v2.4.1-rc1)。試験版のため、不具合が残っている可能性があります。通常版は[v2.4.0](https://github.com/kumajia/FM-Face-Processor/releases/tag/v2.4.0)を利用できます。
+
 #### v2.4.0
 
 - 顔の切り抜きを調整しやすくしました。自動で出た枠を見ながら、拡大表示、切り抜き範囲、回転、襟の移動を同じ画面で調整できます。
@@ -346,6 +358,18 @@ py -3.12 "FM Face Processor.py"
 Keep `FM Face Processor.py`, `requirements.txt`, and the `assets` folder in the same directory structure. Internet access is required while installing dependencies and the first time the local background-removal model is used.
 
 ### What's new
+
+#### v2.4.1-rc1 Hair Trial (test version)
+
+- Adds the `birefnet-portrait-hair` background model, which leaves less background between strands of hair. It is intended for high-end GPUs (about 7.2 GB of VRAM; tested only on an RTX 4080 SUPER). It also runs on CPU, but slowly, and needs about 8 GB of free RAM and a 970 MB download the first time.
+- The background models are now `isnet-general-use` (default) and `birefnet-portrait-hair`.
+- Extends the saved frame upwards automatically when the top of the head would be cut off.
+- Fixes jagged text on PCs with display scaling above 100%.
+- Fixes face detection not working when the app is in a folder with non-English characters in its path.
+- Shows a message while a background model is being downloaded for the first time.
+- Replaces the remove.bg API with the Leonardo.Ai API (optional, paid, off by default). It has not been tested with the real API yet.
+
+[Download the test version](https://github.com/kumajia/FM-Face-Processor/releases/tag/v2.4.1-rc1). It may still have problems. [v2.4.0](https://github.com/kumajia/FM-Face-Processor/releases/tag/v2.4.0) remains available as the regular version.
 
 #### v2.4.0
 
